@@ -535,8 +535,21 @@ source branch are shown with [git-pipe](#git-pipe) once it is set.
 A draft can not be merged, so `Approve + Merge` and `Merge` (`alt-m`, `-M`) ask
 first whether to mark a draft as ready (GitHub `gh pr ready`, GitLab
 `glab mr update --ready`); declining leaves the request alone.
+
+`--bypass`, `--auto`, `--wait` and `--ready` answer these questions ahead of
+time, so `-M` runs without a terminal, e.g. from a script or an agent:
+`--ready` marks a draft as ready, `--wait` waits for a running pipeline first,
+`--bypass` merges past what still blocks (GitHub `--admin`, GitLab
+`--auto-merge=false`, or `Bypass approval rules and merge` where mandatory
+approvals block the forced merge), `--auto` sets auto-merge instead. A request
+that nothing blocks is merged plainly. Without a terminal, a question these
+options leave open fails instead of being asked.
 ```bash
-git-mr [-c|--create] [-a|--approve] [-M|--merge] [-C|--close] [-D|--delete] \
+git-pr -M -n 42 --ready --wait --bypass
+```
+```bash
+git-mr [-c|--create] [-a|--approve] [-M|--merge] [--bypass|--auto] [--wait] [--ready] \
+       [-C|--close] [-D|--delete] \
        [-m|--copy-message] [-i|--issue] [--feedback] [-u|--unresolved] [-r|--raw] \
        [-b|--branch <branch>] [-k|--checkout] [--prod-branch <branch>] \
        [-A|--all] [-n|--number <id>] [-q|--query <query>] [-l|--limit <n>] \

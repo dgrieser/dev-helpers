@@ -207,6 +207,11 @@ shown with git-pipe once it is set.
 A draft can not be merged, so approve + merge and merge ask first whether to
 mark a draft as ready; declining leaves the request alone.
 
+--bypass, --auto, --wait and --ready answer these questions ahead of time, so
+--merge runs without a terminal, e.g. ${APP_NAME} -M -n 42 --wait --bypass. A
+request that nothing blocks is merged plainly. Without a terminal, a question
+the options leave open fails instead of being asked.
+
 Actions:
   -c, --create            create a request from the current branch, or recover
                           the one glab failed to create from it
@@ -235,6 +240,14 @@ Options:
   -A, --all               start with every request state instead of open only;
                           tab switches the state filter inside the picker
   -n, --number <id>       act on <id> and skip the picker
+      --bypass            with --merge, answer the question of a blocked merge
+                          with merging past the requirements: GitHub --admin,
+                          GitLab --auto-merge=false, or the bypass of the
+                          approval rules where they block the forced merge
+      --auto              with --merge, answer it with setting auto-merge
+      --wait              with --merge, wait for a running pipeline first, then
+                          merge as --bypass or --auto say, or plainly
+      --ready             with --merge, mark a draft as ready without asking
   -u, --unresolved        with --feedback, hide resolved discussions
   -r, --raw               with --feedback, print Markdown without rendering
   -q, --query <query>     start the picker with a search query
@@ -272,6 +285,12 @@ abort() {
 
 need_cmd() {
     command -v "${1}" >/dev/null 2>&1 || fail "${1} not found"
+}
+
+# the prompts read from the controlling terminal even when stdin is redirected,
+# so a terminal to ask on is one that /dev/tty opens
+has_terminal() {
+    ( : </dev/tty ) 2>/dev/null
 }
 
 pager() {
@@ -1348,6 +1367,49 @@ wait_mode() {
     esac
 }
 
+# --bypass, --auto and --wait answer the question below ahead of time: the
+# answer it would take, or nothing when they leave it open. Nothing blocking
+# merges, --wait waits for a running pipeline before the merge their mode asks
+# for, --bypass takes the way past the requirements that works, changing the
+# GitLab approval rules where a missing approval blocks the forced merge
+preset_merge_choice() {
+    local plain="${1}"
+    local wait="${2}"
+    local approvals="${3}"
+
+    [ -z "${merge_mode}" ] && [ "${merge_wait}" -eq 0 ] && return 0
+    if [ -n "${wait}" ] && [ "${merge_wait}" -eq 1 ]; then
+        # an auto-merge waits for the required checks only, so --auto waits
+        # here as well and sets it when the merge after the wait is blocked
+        case "${merge_mode}:${wait}" in
+            bypass:wait_bypass)
+                if [ "${approvals}" -eq 1 ]; then
+                    printf 'wait_approvals\n'
+                else
+                    printf 'wait_bypass\n'
+                fi
+                ;;
+            # a merge the wait leaves blocked asks again, the mode answers then
+            *)                  printf 'wait\n' ;;
+        esac
+        return 0
+    fi
+    if [ "${plain}" -eq 1 ]; then
+        printf 'merge\n'
+        return 0
+    fi
+    case "${merge_mode}" in
+        bypass)
+            if [ "${approvals}" -eq 1 ]; then
+                printf 'approvals\n'
+            else
+                printf 'bypass\n'
+            fi
+            ;;
+        auto) printf 'auto\n' ;;
+    esac
+}
+
 # the state of the request as the provider sees it leads the question: its
 # pipeline, and what it still waits for. A running pipeline is the one case
 # where waiting is the answer that does what the target branch asks for, so the
@@ -1361,6 +1423,7 @@ ask_merge_bypass() {
     local retry="${2:-0}"
     local choice pipeline_state requirement prompt rc state rules
     local plain=0
+    local preset=0
     local wait=""
     local approvals=0
     local select_args=()
@@ -1392,8 +1455,18 @@ ask_merge_bypass() {
     elif [ "${approvals}" -eq 1 ]; then
         select_args+=("--default" "approvals")
     fi
-    choice="$(bypass_items "${plain}" "${wait}" "${approvals}" | prompt-select --prompt "${prompt}" \
-        --delimiter '\t' "${select_args[@]}")" || { echo "Abort." 1>&2; return 2; }
+    choice="$(preset_merge_choice "${plain}" "${wait}" "${approvals}")"
+    if [ -n "${choice}" ]; then
+        preset=1
+        printf '%s %s\n' "${prompt}" \
+            "$({ bypass_items 1 wait 1; bypass_items 1 wait_bypass 1; } | awk -F'\t' -v c="${choice}" '$1 == c { print $2; exit }')" 1>&2
+    elif ! has_terminal; then
+        error "No terminal to ask how to merge $(item_ref "${n}"), pass --bypass, --auto or --wait"
+        return 1
+    else
+        choice="$(bypass_items "${plain}" "${wait}" "${approvals}" | prompt-select --prompt "${prompt}" \
+            --delimiter '\t' "${select_args[@]}")" || { echo "Abort." 1>&2; return 2; }
+    fi
     case "${choice}" in
         wait|wait_bypass|wait_approvals)
             state="$(watch_item_pipeline "${n}")"
@@ -1401,6 +1474,9 @@ ask_merge_bypass() {
             # question is asked again against it; so is a wait that was left
             # while the pipeline still runs
             [ "${state}" = "unsuccessful" ] && { ask_merge_bypass "${n}" 1; return "${?}"; }
+            # leaving git-pipe is the answer to a wait the options chose, they
+            # would only choose it again
+            [ "${state}" = "left" ] && [ "${preset}" -eq 1 ] && { echo "Abort." 1>&2; return 2; }
             [ "${state}" = "left" ] && { ask_merge_bypass "${n}" "${retry}"; return "${?}"; }
             if [ "${choice}" = "wait_bypass" ]; then
                 merge_item "${n}" bypass
@@ -1483,8 +1559,15 @@ ask_mark_ready() {
     local n="${1}"
 
     [ "$(item_json "${n}" | jq -r '.draft // false')" = "true" ] || return 0
-    prompt-yes-no "'$(item_ref "${n}")' is a draft, mark it as ready?" \
-        || { echo "Abort." 1>&2; return 2; }
+    if [ "${mark_ready}" -eq 1 ]; then
+        echo "$(item_ref "${n}") is a draft, marking it as ready." 1>&2
+    elif ! has_terminal; then
+        error "$(item_ref "${n}") is a draft and there is no terminal to ask, pass --ready"
+        return 1
+    else
+        prompt-yes-no "'$(item_ref "${n}")' is a draft, mark it as ready?" \
+            || { echo "Abort." 1>&2; return 2; }
+    fi
     set_draft "${n}" ready
 }
 
@@ -2236,6 +2319,12 @@ run_action() {
             ;;
         merge)
             ask_mark_ready "${n}" || return "${?}"
+            # a merge right away would not wait for a pipeline the target
+            # branch does not require, --wait asks for it all the same
+            if [ "${merge_wait}" -eq 1 ] && [ "$(item_pipeline_state "${n}")" = "running" ]; then
+                ask_merge_bypass "${n}"
+                return "${?}"
+            fi
             merge_item "${n}"
             rc=$?
             [ "${rc}" -eq "${RC_MERGE_BLOCKED}" ] && { ask_merge_bypass "${n}"; rc=$?; }
@@ -2509,6 +2598,9 @@ write_state() {
         printf 'raw=%q\n' "${raw}"
         printf 'unresolved=%q\n' "${unresolved}"
         printf 'query=%q\n' "${query}"
+        printf 'merge_mode=%q\n' "${merge_mode}"
+        printf 'merge_wait=%q\n' "${merge_wait}"
+        printf 'mark_ready=%q\n' "${mark_ready}"
     } > "${STATE_FILE}"
 }
 
@@ -2529,6 +2621,9 @@ id=$$
 id_given=0
 key_result=""
 limit="${LIMIT_DEFAULT}"
+mark_ready=0
+merge_mode=""
+merge_wait=0
 mode="default"
 number=""
 output="txt"
@@ -2577,6 +2672,17 @@ while [ "${#}" -gt 0 ]; do
             ;;
         -A|--all)
             state="all"
+            ;;
+        --bypass|--auto)
+            [ -n "${merge_mode}" ] && [ "${merge_mode}" != "${1#--}" ] \
+                && error "--bypass can not be combined with --auto" && usage
+            merge_mode="${1#--}"
+            ;;
+        --wait)
+            merge_wait=1
+            ;;
+        --ready)
+            mark_ready=1
             ;;
         -b|--branch)
             shift
@@ -2725,6 +2831,9 @@ fi
     && error "-u|--unresolved requires --feedback" && usage
 [ "${output}" = "json" ] && [ "${mode}" != "print" ] \
     && error "-o|--output requires -p|--print" && usage
+{ [ -n "${merge_mode}" ] || [ "${merge_wait}" -eq 1 ] || [ "${mark_ready}" -eq 1 ]; } \
+    && [ "${action}" != "merge" ] \
+    && error "--bypass, --auto, --wait and --ready require -M|--merge" && usage
 
 need_cmd git
 need_cmd jq
