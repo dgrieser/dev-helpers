@@ -677,6 +677,38 @@ Search GitLab and/or GitHub for a query.
 git-search <query> [--gitlab|--github]
 ```
 
+### git-stash
+Interactive stash picker: apply, pop, drop or branch off stashes, and stash the
+changes of the working tree.
+
+Without arguments a menu asks whether to stash now or to list the stashes. It
+starts on `Stash now` when there are no stashes yet, otherwise on `List`. Stash
+now asks for a message, which may stay empty for git's own one, and whether to
+include untracked files, when there are some. Esc in the list or in a question
+goes back to the menu, ctrl-c ends it. `-l` or `-q` open the list directly.
+
+The stashes are listed newest on top, with the branch each was made on and its
+message, and the preview shows the stash under the cursor as a diff, untracked
+files included. The keys act on the stash itself, not on its `stash@{N}`, so a
+stash dropped above it never makes a key hit the wrong one.
+
+Every key but `enter` acts inside the picker and reloads the list: `alt-a`
+applies, `alt-p` pops, `alt-d` drops once confirmed and `alt-b` asks for a branch
+to create from the commit the stash was made on, applies it there and drops it.
+`alt-s` and `alt-u` ask for a message and stash the tracked changes, or the
+untracked files with them. `alt-v` opens the files the stash changed one by one
+in vimdiff, against the commit it was made on, and comes back to the picker; the
+untracked files of a stash are left out there, the preview shows them. A refused action, such as an apply that conflicts with the
+working tree, is reported above the header until the next key press. `enter`
+offers the same actions in a menu, `esc` goes back to the list from there.
+
+`<stash>` is an index (`0`), a ref (`stash@{0}`) or the commit of a stash.
+```bash
+git-stash [-l] [-p] [-q <query>]
+git-stash [-a <stash>] [-P <stash>] [-d <stash>] [-S <stash>] [-b <stash> <branch>]
+git-stash -s [-m <message>] [-u] [-k] [--staged] [-- <path>...]
+```
+
 ### git-tag
 Create, delete, or recreate a git tag. After pushing a tag, the pipeline it triggered opens in [git-pipe](#git-pipe), which ends on its own once the pipeline succeeded; a failed pipeline keeps it open to look into and retry.
 ```bash
@@ -737,8 +769,13 @@ menu starts on the add when one of them is given or when the main tree is the
 only worktree of the repository; `add` itself takes them as they are. Esc in the picker or in a question of the add goes back to the menu,
 ctrl-c ends the run, and Tab completes the branches the questions ask for.
 `interactive` opens an `fzf-with-header` picker over every worktree of the
-repository, the main tree on top, listing branch, HEAD and state (main tree,
-current, uncommitted, prunable, unregistered), while the preview names path,
+repository, the main tree on top, listing branch (cyan), state (colored by kind) and
+path (default color). The worktree the picker was started from has its branch marked with a
+green `*`, like the current branch in `git branch`. The state names the
+uncommitted changes as `git-add` does (conflict, unstaged, untracked, staged), or
+prunable or unregistered, and a green `clean` when there is nothing. The path of a mirrored worktree starts at the
+repository name (e.g. `hutbot/feat/x`), the main tree under `WORKSPACE` is the
+repository name alone, any other path is shown in full, while the preview names path,
 branch, upstream, HEAD, state and changes, followed by the changed files and the
 recent commits. `enter` offers in a menu what fits the worktree under the
 cursor: going to it, which prints its path, moving its uncommitted changes to
@@ -748,7 +785,8 @@ search typed so far is the default, else `-b`), adds its worktree and prints
 that path, so a wrapper like
 `gw() { local d; d="$(git-worktree "$@")" && [ -d "${d}" ] && cd "${d}"; }`
 changes into it. `alt-d` and `alt-m` delete and move right from the list, each
-after a confirmation, and the list stays open; leaving it after deleting the
+after a confirmation that names the worktree the same way, cut short with an
+ellipsis when it does not fit the input line, and the list stays open; leaving it after deleting the
 worktree the shell is in prints the main tree instead.
 
 When `add` has to create the branch, the start point is taken from `-B/--base`

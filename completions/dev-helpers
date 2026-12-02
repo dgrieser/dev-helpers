@@ -68,6 +68,12 @@ __dh_local_branches()
     LC_ALL=C git branch --list --format='%(refname:short)' 2>/dev/null
 }
 
+# the stash refs, stash@{0} first
+__dh_stashes()
+{
+    LC_ALL=C git stash list --format='%gd' 2>/dev/null
+}
+
 __dh_all_branches()
 {
     {
@@ -725,6 +731,29 @@ _git-search()
     return 0
 }
 complete -F _git-search git-search
+
+_git-stash()
+{
+    local cur prev
+    __dh_init
+    case "${prev}" in
+        -q|--query|-m|--message) return 0 ;;
+        -a|--apply|-P|--pop|-d|--drop|-S|--show|-b|--branch)
+            __dh_compgen "$(__dh_stashes)"
+            return 0 ;;
+    esac
+    # the word after the stash of --branch is the new branch
+    if [ "${COMP_CWORD}" -ge 3 ] && [[ "${COMP_WORDS[COMP_CWORD-2]}" == @(-b|--branch) ]]; then
+        return 0
+    fi
+    if [[ "${cur}" == -* ]]; then
+        __dh_compgen "-h --help -l --list -p --print -q --query -a --apply -P --pop -d --drop -S --show -b --branch -s --save -m --message -u --include-untracked -k --keep-index --staged"
+    elif [[ " ${COMP_WORDS[*]} " == *" -- "* ]]; then
+        __dh_compgen "$(__dh_changed_files)"
+    fi
+    return 0
+}
+complete -F _git-stash git-stash
 
 _git-tag()
 {

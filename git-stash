@@ -1,0 +1,501 @@
+#!/bin/bash
+
+git() { LC_ALL=C command git -c color.ui=always "$@"; }
+
+APP="$(basename "${0}")"
+
+usage() {
+    cat <<EOF 1>&2
+usage: ${APP} [-h|--help] [-l|--list] [-p|--print] [-q|--query <query>]
+       ${APP} [-a|--apply <stash>] [-P|--pop <stash>] [-d|--drop <stash>] [-S|--show <stash>]
+       ${APP} -b|--branch <stash> <branch>
+       ${APP} -s|--save [-m|--message <message>] [-u|--include-untracked] [-k|--keep-index] [--staged] [-- <path>...]
+
+Interactively apply, pop, drop, show, or branch off git stashes, and stash changes.
+
+Without an option, a menu asks whether to stash the changes now or to list the
+stashes, starting on the stash when there are no stashes yet. Esc in the list
+or in a question of the stash goes back to the menu, ctrl-c ends it.
+
+The list is a picker of the stashes, newest on top, with the diff of the one
+under the cursor in the preview, untracked files included.
+
+<stash> is an index (0), a stash ref (stash@{0}) or the commit of a stash.
+
+Options:
+  -l, --list                    Open the picker without the menu
+  -p, --print                   Print the stash list instead of opening the picker
+  -q, --query <query>           Start the picker with a search query, without the menu
+  -a, --apply <stash>           Apply a stash, keep it in the list
+  -P, --pop <stash>             Apply a stash, drop it once it applied cleanly
+  -d, --drop <stash>            Drop a stash
+  -S, --show <stash>            Print the diff of a stash, untracked files included
+  -b, --branch <stash> <branch> Create <branch> from the commit the stash was
+                                made on, apply the stash there and drop it
+  -s, --save                    Stash the changes of the working tree
+  -m, --message <message>       Message of the stash to save
+  -u, --include-untracked       Stash untracked files as well
+  -k, --keep-index              Keep the staged changes in the working tree
+      --staged                  Stash the staged changes only
+  -h, --help                    Show this help message
+EOF
+    exit 1
+}
+
+error() {
+    echo "ERROR: ${1}" 1>&2
+}
+
+fail() {
+    error "${1}"
+    exit 1
+}
+
+# the picker comes back the moment a key that had the terminal is through, so a
+# message of one of them is only read if it is waited for
+notify() {
+    read -rsn 1 -p "Press any key to continue" < /dev/tty
+    echo 1>&2
+}
+
+CYAN='\e[36m'
+YELLOW='\e[33m'
+FAINT='\e[2m'
+NC='\e[0m'
+
+HEADER="COMMIT\tSTASH\tAGE\tBRANCH\tMESSAGE"
+# the first column is the commit the keys act on: a stash@{N} shifts as soon as
+# a stash above it is dropped, the commit stays the same
+# the message is the last column and may hold runs of spaces itself, so the
+# columns are given as a range that takes it in whole
+COLUMNS="2.."
+# enter ends the picker for a menu of what to do with the stash under the
+# cursor; everything else runs inside it: applying, popping, dropping, branching
+# off and saving silently with a reload, vimdiff with the terminal handed over
+EXPECT_KEYS="enter,esc,ctrl-c"
+RELOAD_KEYS="alt-a,alt-p,alt-d,alt-b,alt-s,alt-u"
+EXEC_KEYS="alt-v"
+KEY_DESCS="enter:actions,alt-a:apply,alt-p:pop,alt-d:drop,alt-b:branch,alt-s:save,alt-u:save with untracked,alt-v:vimdiff"
+
+# The stash ref of a commit, looked up in the stash reflog at the moment it is
+# needed, as the index of a stash changes whenever one above it goes.
+stash_ref_of() {
+    local commit="${1}" ref sha
+    while read -r ref sha; do
+        if [ "${sha}" = "${commit}" ]; then
+            echo "${ref}"
+            return 0
+        fi
+    done < <(git stash list --format='%gd %H')
+    return 1
+}
+
+# An index, a stash ref or the commit of a stash, resolved to the stash ref.
+resolve_stash() {
+    local stash="${1}" commit
+    [ -n "${stash}" ] || fail "No stash given"
+    [[ "${stash}" =~ ^[0-9]+$ ]] && stash="stash@{${stash}}"
+    commit="$(git rev-parse -q --verify "${stash}^{commit}" 2>/dev/null)" ||
+        fail "No such stash: ${1}"
+    stash_ref_of "${commit}" || fail "Not a stash: ${1}"
+}
+
+show_stash() {
+    git --no-pager stash show --patch --stat --include-untracked --color=always "${1}"
+}
+
+# git-diff opens the files the stash changed one after the other, against the
+# commit it was made on; its untracked files are a commit of their own and not
+# among them
+vimdiff_stash() {
+    local commit
+    commit="$(git rev-parse "${1}")" || return 1
+    git-diff --vim commits "${commit}" "${commit}" || notify
+}
+
+# One row per stash, newest on top: fzf-with-header shows the first row at the
+# bottom, so the rows are fed reversed below the header, and a load puts the
+# cursor on the last row, the top one, unless a search is on.
+print_stashes() {
+    local ref sha age subject branch text text_color text_reset
+    {
+        printf '%b\n' "${HEADER}"
+        while IFS=$'\t' read -r ref sha age subject; do
+            # the subject is "WIP on <branch>: <commit> <subject>" for a stash
+            # without a message and "On <branch>: <message>" for one with it
+            branch="${subject#WIP on }"
+            branch="${branch#On }"
+            branch="${branch%%: *}"
+            text="${subject#*: }"
+            # the message is printed as it is: escapes in it are text, not
+            # line breaks that would split the row
+            text_color=""
+            text_reset=""
+            if [[ "${subject}" == "WIP on "* ]]; then
+                text="WIP ${text}"
+                text_color="${FAINT}"
+                text_reset="${NC}"
+            fi
+            printf "%s\t%b%s%b\t%s\t%b%s%b\t%b%s%b\n" "${sha}" "${CYAN}" "${ref}" "${NC}" \
+                "${age}" "${YELLOW}" "${branch}" "${NC}" "${text_color}" "${text}" "${text_reset}"
+        done < <(git stash list --format=$'%gd\t%H\t%cr\t%gs') | tac
+    } | column -t -s $'\t'
+}
+
+save_stash() {
+    local args=(push)
+    [ -n "${message}" ] && args+=(--message "${message}")
+    [ "${include_untracked}" -eq 1 ] && args+=(--include-untracked)
+    [ "${keep_index}" -eq 1 ] && args+=(--keep-index)
+    [ "${staged}" -eq 1 ] && args+=(--staged)
+    [ "${#paths[@]}" -gt 0 ] && args+=(-- "${paths[@]}")
+    # stash push says "No local changes to save" and exits 0 when there is
+    # nothing, which would look like a stash was made
+    if [ "${#paths[@]}" -eq 0 ]; then
+        if [ "${staged}" -eq 1 ]; then
+            git diff --cached --quiet && fail "No staged changes to save"
+        elif [ "${include_untracked}" -eq 1 ]; then
+            [ -n "$(git status --porcelain --untracked-files=all)" ] || fail "No local changes to save"
+        else
+            [ -n "$(git status --porcelain --untracked-files=no)" ] || fail "No local changes to save"
+        fi
+    fi
+    git stash "${args[@]}"
+}
+
+# Enter: a menu of what to do with the stash; esc returns to the list, as does an
+# action that went wrong, once its message was read.
+pick_actions() {
+    local ref="${1}" action branch
+    action="$(printf "apply\tApply\npop\tPop\nbranch\tBranch off\ndrop\tDrop\n" |
+        prompt-select --no-abort-message --prompt "${ref}:" --delimiter $'\t')"
+    case "${?}" in
+        0) ;;
+        130) pick_leave ctrl-c ;;
+        *) exit 0 ;;
+    esac
+    case "${action}" in
+        apply|pop)
+            git stash "${action}" "${ref}" || notify
+            ;;
+        branch)
+            branch="$(prompt-input --complete --prompt "Branch:" --no-abort-message </dev/null)"
+            case "${?}" in
+                0) ;;
+                130) pick_leave ctrl-c ;;
+                *) exit 0 ;;
+            esac
+            [ -n "${branch}" ] || exit 0
+            git stash branch "${branch}" "${ref}" || notify
+            ;;
+        drop)
+            prompt-no-yes "Drop ${ref}?" --no-abort-message
+            case "${?}" in
+                0) ;;
+                130) pick_leave ctrl-c ;;
+                *) exit 0 ;;
+            esac
+            git stash drop "${ref}" || notify
+            ;;
+    esac
+    exit 0
+}
+
+# A key that reloads the list has only its stderr shown above the header, but git
+# reports the conflicts of an apply on stdout, so the whole output of a failed
+# command goes to stderr; a successful one keeps quiet. Only the last lines fit
+# there, so the conflict and error lines are picked out of git's status report.
+run_reported() {
+    local output rc lines
+    output="$("$@" 2>&1)"
+    rc="${?}"
+    [ "${rc}" -eq 0 ] && return 0
+    lines="$(printf '%s\n' "${output}" | grep -E '^(CONFLICT|error|fatal|ERROR)')"
+    printf '%s\n' "${lines:-${output}}" 1>&2
+    return "${rc}"
+}
+
+# Opened from the menu, esc returns to it and ctrl-c ends both; alone the picker
+# ends either way. fzf-with-header ends with 1 for a key command's 255, and with 0
+# for its 1.
+pick_leave() {
+    [ "${1}" = "ctrl-c" ] && [ -n "${GIT_STASH_MENU}" ] && exit 1
+    exit 255
+}
+
+# Called by fzf-with-header with the key on the first line and the row it was
+# pressed on below: exit 1 ends the picker with what was printed, 255 without
+# anything, and 0 lists the stashes again.
+pick_key() {
+    local key line commit ref
+    key="$(printf '%s\n' "${key_result}" | head -n 1)"
+    line="$(printf '%s\n' "${key_result}" | sed -n '2p')"
+    commit="$(printf '%s\n' "${line}" | awk -F '  +' '{ print $1 }')"
+
+    case "${key}" in
+        esc|ctrl-c)
+            pick_leave "${key}"
+            ;;
+        alt-s|alt-u)
+            message="${FZF_WITH_HEADER_ANSWER}"
+            [ "${key}" = "alt-u" ] && include_untracked=1
+            run_reported save_stash
+            exit 0
+            ;;
+    esac
+    [ -n "${commit}" ] || exit 0
+    ref="$(stash_ref_of "${commit}")" || fail "Stash is gone: ${commit}"
+
+    case "${key}" in
+        enter)
+            pick_actions "${ref}"
+            ;;
+        alt-v)
+            vimdiff_stash "${ref}"
+            ;;
+        alt-a)
+            run_reported git stash apply "${ref}"
+            ;;
+        alt-p)
+            run_reported git stash pop "${ref}"
+            ;;
+        alt-d)
+            run_reported git stash drop "${ref}"
+            ;;
+        alt-b)
+            [ -n "${FZF_WITH_HEADER_ANSWER}" ] || exit 0
+            run_reported git stash branch "${FZF_WITH_HEADER_ANSWER}" "${ref}"
+            ;;
+        *)
+            fail "Unknown key: ${key}"
+            ;;
+    esac
+    exit 0
+}
+
+pick_stashes() {
+    # fzf-with-header runs the commands through a shell and the key command
+    # also without one, so no quoting works for both: a path with spaces is
+    # replaced by the command name, when that finds the same script
+    self="$(readlink -f -- "${0}")"
+    if [[ "${self}" =~ [[:space:]] ]]; then
+        [ "$(readlink -f -- "$(command -v "${APP}")" 2>/dev/null)" = "${self}" ] ||
+            fail "Cannot run the picker from a path with spaces: ${self}"
+        self="${APP}"
+    fi
+    # the list comes from --print, which fzf runs itself once the picker is
+    # open, so building it here as well would only hold the picker back
+    fzf-with-header --key-command "${self} --key" \
+                    --key-descriptions "${KEY_DESCS}" \
+                    --reload-keys "${RELOAD_KEYS}" \
+                    --exec-keys "${EXEC_KEYS}" \
+                    --confirm "alt-d:Drop {2}?" \
+                    --ask "alt-b:Branch for {2}:" \
+                    --ask "alt-s:Stash message (tracked changes):" \
+                    --ask "alt-u:Stash message (with untracked):" \
+                    --columns "${COLUMNS}" \
+                    --command "${self} --print" \
+                    ${query:+"${query}"} \
+                    --preview="${self} --show {1}" \
+                    --preview-window=right:60%,nowrap \
+                    --bind='load:transform:[ -n "${FZF_QUERY}" ] && echo first || echo last' \
+                    --expect="${EXPECT_KEYS}"
+}
+
+# Stash now: the message may stay empty for git's own one, and the untracked files
+# are asked about only when there are some. Esc in a question goes back to the
+# menu (2), ctrl-c ends it (130).
+interactive_save() {
+    local rc answer
+    # --complete with nothing to complete tells esc (1) from ctrl-c (130)
+    message="$(prompt-input --complete --prompt "Stash message:" --no-abort-message </dev/null)"
+    rc="${?}"
+    [ "${rc}" -eq 130 ] && return 130
+    [ "${rc}" -eq 0 ] || return 2
+    # ls-files lists the current dir only, stash push takes the whole repository
+    if [ -n "$(git -C "$(git rev-parse --show-toplevel)" ls-files --others --exclude-standard --directory --no-empty-directory)" ]; then
+        # a select tells esc (1) from an answer, which a yes/no prompt does not
+        answer="$(printf "no\tTracked changes only\nyes\tInclude untracked files\n" |
+            prompt-select --prompt "Untracked files:" --delimiter $'\t' --no-abort-message)"
+        rc="${?}"
+        case "${rc}" in
+            0) ;;
+            130) return 130 ;;
+            *) return 2 ;;
+        esac
+        [ "${answer}" = "yes" ] && include_untracked=1
+    fi
+    save_stash
+}
+
+# Without arguments a menu asks whether to stash the changes now or to list the
+# stashes, starting on the stash when there are none yet. A failed or backed out
+# stash and esc in the list come back here; esc here or ctrl-c anywhere ends it.
+menu() {
+    local choice default rc
+    export GIT_STASH_MENU=1
+    default="list"
+    [ -z "$(git stash list -n 1 --format=%H)" ] && default="save"
+    while true; do
+        choice="$(printf "save\tStash now\nlist\tList\n" |
+            prompt-select --prompt "Stash:" --delimiter $'\t' --default "${default}" --no-abort-message)" ||
+            exit 1
+        default="${choice}"
+        case "${choice}" in
+            save)
+                ( interactive_save )
+                rc="${?}"
+                case "${rc}" in
+                    0) exit 0 ;;
+                    130) exit 1 ;;
+                esac
+                ;;
+            list)
+                pick_stashes
+                rc="${?}"
+                # 1 is esc, back to the menu; anything else ended the picker
+                [ "${rc}" -eq 1 ] || exit 0
+                ;;
+            *)
+                exit 1
+                ;;
+        esac
+    done
+}
+
+mode="list"
+menu=1
+query=""
+action=""
+stash_arg=""
+branch_arg=""
+message=""
+include_untracked=0
+keep_index=0
+staged=0
+paths=()
+key_result=""
+
+set_action() {
+    [ -z "${action}" ] || fail "Only one of --apply, --pop, --drop, --show, --branch, --save at a time"
+    action="${1}"
+    mode="action"
+}
+
+while [ "${#}" -gt 0 ]; do
+    case "${1}" in
+        -h|--help)
+            usage
+            ;;
+        -l|--list)
+            menu=0
+            ;;
+        -p|--print)
+            mode="print"
+            ;;
+        -q|--query)
+            shift
+            [ -z "${1}" ] && fail "Missing argument for query"
+            query="${1}"
+            menu=0
+            ;;
+        -a|--apply|-P|--pop|-d|--drop|-S|--show)
+            case "${1}" in
+                -a|--apply) set_action apply ;;
+                -P|--pop) set_action pop ;;
+                -d|--drop) set_action drop ;;
+                -S|--show) set_action show ;;
+            esac
+            shift
+            [ -z "${1}" ] && fail "Missing stash"
+            stash_arg="${1}"
+            ;;
+        -b|--branch)
+            set_action branch
+            shift
+            [ -z "${1}" ] && fail "Missing stash"
+            stash_arg="${1}"
+            shift
+            [ -z "${1}" ] && fail "Missing branch"
+            branch_arg="${1}"
+            ;;
+        -s|--save)
+            set_action save
+            ;;
+        -m|--message)
+            shift
+            [ -z "${1}" ] && fail "Missing argument for message"
+            message="${1}"
+            ;;
+        -u|--include-untracked)
+            include_untracked=1
+            ;;
+        -k|--keep-index)
+            keep_index=1
+            ;;
+        --staged)
+            staged=1
+            ;;
+        --key)
+            shift
+            key_result="${1}"
+            mode="key"
+            ;;
+        --)
+            shift
+            paths+=("${@}")
+            break
+            ;;
+        *)
+            error "Unknown option: ${1}"
+            usage
+            ;;
+    esac
+    shift
+done
+
+if [ "${action}" != "save" ]; then
+    { [ -n "${message}" ] || [ "${include_untracked}" -eq 1 ] || [ "${keep_index}" -eq 1 ] ||
+        [ "${staged}" -eq 1 ] || [ "${#paths[@]}" -gt 0 ]; } &&
+        fail "--message, --include-untracked, --keep-index, --staged and paths only go with --save"
+fi
+[ "${staged}" -eq 1 ] && [ "${include_untracked}" -eq 1 ] && fail "Cannot use --staged and --include-untracked together"
+
+# stash commands work from a subdirectory as well, but the picker's commands are
+# run by fzf, so the repository is checked once up front
+git rev-parse --show-toplevel &>/dev/null || fail "Not a git repo?"
+
+case "${mode}" in
+    key)
+        pick_key
+        ;;
+    print)
+        print_stashes
+        ;;
+    action)
+        case "${action}" in
+            save)
+                save_stash
+                ;;
+            show)
+                ref="$(resolve_stash "${stash_arg}")" || exit 1
+                show_stash "${ref}"
+                ;;
+            branch)
+                ref="$(resolve_stash "${stash_arg}")" || exit 1
+                git stash branch "${branch_arg}" "${ref}"
+                ;;
+            *)
+                ref="$(resolve_stash "${stash_arg}")" || exit 1
+                git stash "${action}" "${ref}"
+                ;;
+        esac
+        ;;
+    list)
+        if [ "${menu}" -eq 1 ]; then
+            menu
+        else
+            pick_stashes
+        fi
+        ;;
+esac
