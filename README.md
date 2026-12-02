@@ -687,19 +687,25 @@ now asks for a message, which may stay empty for git's own one, and whether to
 include untracked files, when there are some. Esc in the list or in a question
 goes back to the menu, ctrl-c ends it. `-l` or `-q` open the list directly.
 
-The stashes are listed newest on top, with the branch each was made on and its
-message, and the preview shows the stash under the cursor as a diff, untracked
+The stashes are listed newest on top, by their message, or by their `stash@{N}`
+when they have none, with their age and the branch each was made on, and the preview shows the stash under the cursor as a diff, untracked
 files included. The keys act on the stash itself, not on its `stash@{N}`, so a
 stash dropped above it never makes a key hit the wrong one.
 
 Every key but `enter` acts inside the picker and reloads the list: `alt-a`
-applies, `alt-p` pops, `alt-d` drops once confirmed and `alt-b` asks for a branch
-to create from the commit the stash was made on, applies it there and drops it.
+applies (restores the changes and keeps the stash), `alt-p` pops (restores the
+changes and deletes the stash once they applied cleanly), `alt-d` drops (deletes
+the stash and its changes) once confirmed and `alt-b` asks for a branch to create
+from the commit the stash was made on, pops it there. Questions name a stash by
+its message, or by its `stash@{N}` when it was saved without one.
 `alt-s` and `alt-u` ask for a message and stash the tracked changes, or the
 untracked files with them. `alt-v` opens the files the stash changed one by one
 in vimdiff, against the commit it was made on, and comes back to the picker; the
 untracked files of a stash are left out there, the preview shows them. A refused action, such as an apply that conflicts with the
-working tree, is reported above the header until the next key press. `enter`
+working tree, is reported above the header until the next key press. A
+conflict is named there with its files, and stays on the footer in red for as
+long as there are unmerged files; git keeps the stash then, so it can be dropped
+once the conflicts are resolved. `enter`
 offers the same actions in a menu, `esc` goes back to the list from there.
 
 `<stash>` is an index (`0`), a ref (`stash@{0}`) or the commit of a stash.
@@ -770,7 +776,7 @@ only worktree of the repository; `add` itself takes them as they are. Esc in the
 ctrl-c ends the run, and Tab completes the branches the questions ask for.
 `interactive` opens an `fzf-with-header` picker over every worktree of the
 repository, the main tree on top, listing branch (cyan), state (colored by kind) and
-path (default color). The worktree the picker was started from has its branch marked with a
+path (the color of `COLOR_TABLE_COLUMN_4` in `~/.colorrc`). The worktree the picker was started from has its branch marked with a
 green `*`, like the current branch in `git branch`. The state names the
 uncommitted changes as `git-add` does (conflict, unstaged, untracked, staged), or
 prunable or unregistered, and a green `clean` when there is nothing. The path of a mirrored worktree starts at the

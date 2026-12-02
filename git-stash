@@ -60,14 +60,15 @@ notify() {
 
 CYAN='\e[36m'
 YELLOW='\e[33m'
-FAINT='\e[2m'
+RED_BOLD='\e[1;31m'
 NC='\e[0m'
 
-HEADER="COMMIT\tSTASH\tAGE\tBRANCH\tMESSAGE"
+HEADER="COMMIT\tSTASH\tAGE\tBRANCH"
 # the first column is the commit the keys act on: a stash@{N} shifts as soon as
 # a stash above it is dropped, the commit stays the same
-# the message is the last column and may hold runs of spaces itself, so the
-# columns are given as a range that takes it in whole
+# the stash is named by its message, or by its stash@{N} without one, first, so
+# a long branch name can not push it out of sight; the columns are a range, which
+# shows a row in whole whatever its fields hold
 COLUMNS="2.."
 # enter ends the picker for a menu of what to do with the stash under the
 # cursor; everything else runs inside it: applying, popping, dropping, branching
@@ -87,6 +88,24 @@ stash_ref_of() {
             return 0
         fi
     done < <(git stash list --format='%gd %H')
+    return 1
+}
+
+# What a question names a stash by: its message, or the stash ref for a stash
+# saved without one, whose subject is git's "WIP on <branch>: <commit> ...".
+stash_name() {
+    local commit="${1}" ref sha subject
+    while IFS=$'\t' read -r ref sha subject; do
+        [ "${sha}" = "${commit}" ] || continue
+        if [[ "${subject}" == "On "*": "* ]]; then
+            # typographic quotes: the prompt tools show straight ones as spaces
+            # shellcheck disable=SC1111
+            echo "“${subject#*: }”"
+        else
+            echo "${ref}"
+        fi
+        return 0
+    done < <(git stash list --format=$'%gd\t%H\t%gs')
     return 1
 }
 
@@ -117,7 +136,7 @@ vimdiff_stash() {
 # bottom, so the rows are fed reversed below the header, and a load puts the
 # cursor on the last row, the top one, unless a search is on.
 print_stashes() {
-    local ref sha age subject branch text text_color text_reset
+    local ref sha age subject branch name color
     {
         printf '%b\n' "${HEADER}"
         while IFS=$'\t' read -r ref sha age subject; do
@@ -126,18 +145,18 @@ print_stashes() {
             branch="${subject#WIP on }"
             branch="${branch#On }"
             branch="${branch%%: *}"
-            text="${subject#*: }"
-            # the message is printed as it is: escapes in it are text, not
-            # line breaks that would split the row
-            text_color=""
-            text_reset=""
+            # a stash is named by its message, or by its ref when it has none;
+            # the message is printed as it is: escapes in it are text, not line
+            # breaks that would split the row
             if [[ "${subject}" == "WIP on "* ]]; then
-                text="WIP ${text}"
-                text_color="${FAINT}"
-                text_reset="${NC}"
+                name="${ref}"
+                color="${CYAN}"
+            else
+                name="${subject#*: }"
+                color=""
             fi
-            printf "%s\t%b%s%b\t%s\t%b%s%b\t%b%s%b\n" "${sha}" "${CYAN}" "${ref}" "${NC}" \
-                "${age}" "${YELLOW}" "${branch}" "${NC}" "${text_color}" "${text}" "${text_reset}"
+            printf "%s\t%b%s%b\t%s\t%b%s%b\n" "${sha}" "${color}" "${name}" "${color:+${NC}}" \
+                "${age}" "${YELLOW}" "${branch}" "${NC}"
         done < <(git stash list --format=$'%gd\t%H\t%cr\t%gs') | tac
     } | column -t -s $'\t'
 }
@@ -163,12 +182,29 @@ save_stash() {
     git stash "${args[@]}"
 }
 
+# An action of the enter menu that went wrong: a conflict is named once more below
+# git's own report, which it would be easy to miss in, and the message waits.
+action_failed() {
+    report_conflict
+    notify
+}
+
+report_conflict() {
+    local report
+    report="$(conflict_report)" && printf '\n%b%s%b\n' "${RED_BOLD}" "${report}" "${NC}" 1>&2
+    return 0
+}
+
 # Enter: a menu of what to do with the stash; esc returns to the list, as does an
 # action that went wrong, once its message was read.
 pick_actions() {
-    local ref="${1}" action branch
-    action="$(printf "apply\tApply\npop\tPop\nbranch\tBranch off\ndrop\tDrop\n" |
-        prompt-select --no-abort-message --prompt "${ref}:" --delimiter $'\t')"
+    local ref="${1}" name="${2}" action branch
+    action="$(printf "%s\n" \
+        $'apply\tApply: restore the changes, keep the stash' \
+        $'pop\tPop: restore the changes, delete the stash' \
+        $'branch\tBranch off: new branch where the stash was made, pop it there' \
+        $'drop\tDrop: delete the stash, changes are lost' |
+        prompt-select --no-abort-message --prompt "${name}:" --delimiter $'\t')"
     case "${?}" in
         0) ;;
         130) pick_leave ctrl-c ;;
@@ -176,7 +212,8 @@ pick_actions() {
     esac
     case "${action}" in
         apply|pop)
-            git stash "${action}" "${ref}" || notify
+            conflicts_before
+            run_shown git stash "${action}" "${ref}" || action_failed
             ;;
         branch)
             branch="$(prompt-input --complete --prompt "Branch:" --no-abort-message </dev/null)"
@@ -186,10 +223,11 @@ pick_actions() {
                 *) exit 0 ;;
             esac
             [ -n "${branch}" ] || exit 0
-            git stash branch "${branch}" "${ref}" || notify
+            conflicts_before
+            run_shown git stash branch "${branch}" "${ref}" || action_failed
             ;;
         drop)
-            prompt-no-yes "Drop ${ref}?" --no-abort-message
+            prompt-no-yes "Drop ${name}?" --no-abort-message
             case "${?}" in
                 0) ;;
                 130) pick_leave ctrl-c ;;
@@ -207,12 +245,75 @@ pick_actions() {
 # there, so the conflict and error lines are picked out of git's status report.
 run_reported() {
     local output rc lines
+    conflicts_before
     output="$("$@" 2>&1)"
     rc="${?}"
     [ "${rc}" -eq 0 ] && return 0
+    stash_output="${output}"
+    if lines="$(conflict_report)"; then
+        printf '%s\n' "${lines}" 1>&2
+        return "${rc}"
+    fi
     lines="$(printf '%s\n' "${output}" | grep -E '^(CONFLICT|error|fatal|ERROR)')"
     printf '%s\n' "${lines:-${output}}" 1>&2
     return "${rc}"
+}
+
+# The files left unmerged in the working tree, comma separated; fails when there
+# are none.
+conflicted_paths() {
+    local paths
+    paths="$(command git diff --name-only --diff-filter=U 2>/dev/null | paste -sd ',' | sed 's/,/, /g')"
+    [ -n "${paths}" ] || return 1
+    printf '%s' "${paths}"
+}
+
+# Whether there were conflicts before an action: git refuses to apply a stash on
+# top of them, so they are not the stash's, and dropping it would lose it.
+conflicts_before() {
+    had_conflicts=0
+    conflicted_paths >/dev/null && had_conflicts=1
+    return 0
+}
+
+# What a conflicting apply, pop or branch leaves behind, and what to do about it:
+# git keeps the stash then, so it is still there once the conflicts are resolved.
+# Conflicts that were there before the action are not its own, so they are not
+# reported.
+conflict_report() {
+    local paths errors
+    [ "${had_conflicts:-0}" -eq 0 ] || return 1
+    paths="$(conflicted_paths)" || return 1
+    printf 'CONFLICT in %s\n' "${paths}"
+    # git can fail to restore a part of the stash on top of the conflicts, e.g. an
+    # untracked file that is in the way: dropping the stash would lose that part
+    errors="$(printf '%s\n' "${stash_output}" | sed 's/\x1b\[[0-9;]*m//g' | grep -E '^(error|fatal):')"
+    if [ -n "${errors}" ]; then
+        printf '%s\n' "${errors}"
+        printf 'The stash is kept and not all of it was restored: do not drop it yet.\n'
+    else
+        printf 'The stash is kept: resolve the conflicts, then drop it.\n'
+    fi
+}
+
+# Run a stash command with its output on the terminal, keeping a copy of it for
+# conflict_report.
+run_shown() {
+    local file rc
+    file="$(mktemp)" || { "$@"; return; }
+    "$@" 2>&1 | tee "${file}"
+    rc="${PIPESTATUS[0]}"
+    stash_output="$(cat "${file}")"
+    rm -f "${file}"
+    return "${rc}"
+}
+
+# A conflict stays on the footer for as long as there are unmerged files, so it is
+# still in sight after the message above the header is gone.
+print_footer() {
+    local paths
+    paths="$(conflicted_paths)" || return 0
+    printf '%b' "${RED_BOLD}⚠ CONFLICT in ${paths}${NC}"
 }
 
 # Opened from the menu, esc returns to it and ctrl-c ends both; alone the picker
@@ -248,7 +349,7 @@ pick_key() {
 
     case "${key}" in
         enter)
-            pick_actions "${ref}"
+            pick_actions "${ref}" "$(stash_name "${commit}")"
             ;;
         alt-v)
             vimdiff_stash "${ref}"
@@ -283,22 +384,28 @@ pick_stashes() {
             fail "Cannot run the picker from a path with spaces: ${self}"
         self="${APP}"
     fi
+    # the load binding puts the cursor on the newest stash, and as it takes the
+    # load event, it also has the footer rebuilt, so a conflict a key left shows
+    # up there right away
     # the list comes from --print, which fzf runs itself once the picker is
     # open, so building it here as well would only hold the picker back
     fzf-with-header --key-command "${self} --key" \
                     --key-descriptions "${KEY_DESCS}" \
                     --reload-keys "${RELOAD_KEYS}" \
                     --exec-keys "${EXEC_KEYS}" \
-                    --confirm "alt-d:Drop {2}?" \
-                    --ask "alt-b:Branch for {2}:" \
+                    --confirm "alt-d:Drop stash?" \
+                    --question-command "alt-d:${self} --question Drop {1}" \
+                    --ask "alt-b:Branch for stash:" \
+                    --question-command "alt-b:${self} --question 'Branch for' {1}" \
                     --ask "alt-s:Stash message (tracked changes):" \
                     --ask "alt-u:Stash message (with untracked):" \
+                    --footer-prefix "${self} --footer" \
                     --columns "${COLUMNS}" \
                     --command "${self} --print" \
                     ${query:+"${query}"} \
                     --preview="${self} --show {1}" \
                     --preview-window=right:60%,nowrap \
-                    --bind='load:transform:[ -n "${FZF_QUERY}" ] && echo first || echo last' \
+                    --bind='load:transform:a=last; [ -n "${FZF_QUERY}" ] && a=first; printf "%s" "${a}${FZF_WITH_HEADER_FOOTER_ACTION:++${FZF_WITH_HEADER_FOOTER_ACTION}}"' \
                     --expect="${EXPECT_KEYS}"
 }
 
@@ -436,6 +543,21 @@ while [ "${#}" -gt 0 ]; do
         --staged)
             staged=1
             ;;
+        # the question of a picker key, naming the stash of the commit given
+        --question)
+            shift
+            question_text="${1}"
+            shift
+            stash_name="$(stash_name "${1}")" || stash_name="stash"
+            case "${question_text}" in
+                Drop) printf 'Drop %s?' "${stash_name}" ;;
+                *) printf '%s %s:' "${question_text}" "${stash_name}" ;;
+            esac
+            exit 0
+            ;;
+        --footer)
+            mode="footer"
+            ;;
         --key)
             shift
             key_result="${1}"
@@ -469,6 +591,9 @@ case "${mode}" in
     key)
         pick_key
         ;;
+    footer)
+        print_footer
+        ;;
     print)
         print_stashes
         ;;
@@ -483,11 +608,13 @@ case "${mode}" in
                 ;;
             branch)
                 ref="$(resolve_stash "${stash_arg}")" || exit 1
-                git stash branch "${branch_arg}" "${ref}"
+                conflicts_before
+                run_shown git stash branch "${branch_arg}" "${ref}" || { report_conflict; exit 1; }
                 ;;
             *)
                 ref="$(resolve_stash "${stash_arg}")" || exit 1
-                git stash "${action}" "${ref}"
+                [ "${action}" = "drop" ] || conflicts_before
+                run_shown git stash "${action}" "${ref}" || { report_conflict; exit 1; }
                 ;;
         esac
         ;;
