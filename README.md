@@ -511,7 +511,8 @@ of the open ones.
 request - GitLab `.../-/merge_requests/<id>`, GitHub `.../pull/<id>` - names
 the repository and the request at once: the request is acted on as with
 `-n <id>`, and its source branch is not checked out. So `git-pr -m <url>`
-copies the channel message of a request straight from its link.
+copies the channel message of a request straight from its link, and
+`git-pr --print-message <url>` prints it to stdout.
 
 A request that needs no approval - its rules ask for none or it has every
 approval it needs - is merged by `Approve + Merge` without approving it; a
@@ -559,7 +560,7 @@ git-pr -M -n 42 --ready --wait --bypass
 ```bash
 git-mr [-c|--create] [-a|--approve] [-M|--merge] [--bypass|--auto] [--wait] [--ready] \
        [-C|--close] [-D|--delete] \
-       [-m|--copy-message] [-i|--issue] [--feedback] [-u|--unresolved] [-r|--raw] \
+       [-m|--copy-message] [--print-message] [-i|--issue] [--feedback] [-u|--unresolved] [-r|--raw] \
        [-b|--branch <branch>] [-k|--checkout] [--prod-branch <branch>] \
        [-A|--all] [-n|--number <id>] [-q|--query <query>] [-l|--limit <n>] \
        [-p|--print] [-o txt|json] [<project>|<url>]

@@ -231,6 +231,8 @@ Actions:
   -D, --delete            delete the selected request (GitLab only), then ask
                           whether to delete its source branch, as for --close
   -m, --copy-message      copy a channel message for the selected request
+      --print-message     print the channel message of the request of -n or
+                          of a URL to stdout instead of copying it
   -i, --issue             create an issue from the selected request
       --feedback          print the comments and review feedback
   <none>                  ask, or show with -n/--number
@@ -265,7 +267,8 @@ Options:
 can be handled without changing directory first. The URL of a request (GitLab
 .../-/merge_requests/<id>, GitHub .../pull/<id>) names the repository and the
 request at once: the request is acted on as with -n <id>, and its source branch
-is not checked out, so ${APP_NAME} -m <url> copies its channel message.
+is not checked out, so ${APP_NAME} -m <url> copies its channel message, and
+${APP_NAME} --print-message <url> prints it.
 EOF
     exit 1
 }
@@ -2328,6 +2331,7 @@ action_label() {
         close)    echo "close" ;;
         delete)   echo "delete" ;;
         copy)     echo "copy message" ;;
+        message)  echo "print message" ;;
         feedback) echo "comments" ;;
         issue)    echo "issue" ;;
         create)   echo "create" ;;
@@ -2371,6 +2375,7 @@ run_action() {
         close)    close_item "${n}" ;;
         delete)   delete_item "${n}" ;;
         copy)     copy_message "${n}" ;;
+        message)  channel_message "${n}" && echo ;;
         feedback) show_feedback "${n}" ;;
         issue)    create_issue "${n}" ;;
         *)        error "Unknown action: ${act}"; return 1 ;;
@@ -2701,6 +2706,9 @@ while [ "${#}" -gt 0 ]; do
         -m|--copy-message)
             set_action "copy"
             ;;
+        --print-message)
+            set_action "message"
+            ;;
         -i|--issue)
             set_action "issue"
             ;;
@@ -2862,6 +2870,10 @@ fi
     && error "-A|--all can not be combined with -c|--create" && usage
 [ -n "${number}" ] && [ "${action}" = "create" ] \
     && error "-n|--number can not be combined with -c|--create" && usage
+# printed by the run itself, so a picker (its output on the terminal) does not
+# fit it
+[ "${action}" = "message" ] && [ -z "${number}" ] \
+    && error "--print-message requires -n|--number or a request URL" && usage
 [ "${raw}" -eq 1 ] && [ "${action}" != "feedback" ] \
     && error "-r|--raw requires --feedback" && usage
 [ "${unresolved}" -eq 1 ] && [ "${action}" != "feedback" ] \
