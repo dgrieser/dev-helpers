@@ -14,7 +14,8 @@ Create, delete, or reset a Git branch.
 Options:
   -D, --delete          Delete BRANCH_NAME, or infer the current branch if omitted
                         Also delete its upstream remote branch if defined
-                        If deleting the current branch, check out the default branch first
+                        If the main tree has it checked out, check out the default branch there first
+                        If a linked worktree has it checked out, remove that worktree first
   -R, --reset           Reset hard to the current branch upstream, or BRANCH_NAME upstream
   -B, --backup          Backup the current branch into a new backup branch
   -y, --yes             Run without prompting
@@ -73,13 +74,64 @@ is_remote_upstream() {
 	git remote get-url "${remote_name}" >/dev/null 2>&1
 }
 
+# checks out the default branch in the worktree DIR, the current one by default
 checkout_default_branch() {
 	default_branch="$(git-default)" || return "${?}"
 	if [ -z "${default_branch}" ]; then
 		fail "No default branch found"
 	fi
 
-	git-color checkout "${default_branch}"
+	git-color -C "${1:-.}" checkout "${default_branch}"
+}
+
+# the worktree a branch is checked out in, if any; -z keeps the paths as they
+# are, the plain porcelain output quotes unusual ones
+branch_worktree() {
+	git worktree list --porcelain -z 2>/dev/null | awk -v RS='\0' -v ref="refs/heads/${1}" '
+		/^worktree / { wt = substr($0, 10) }
+		$0 == "branch " ref { print wt; exit }'
+}
+
+# the main tree is always the first worktree git lists
+main_tree() {
+	git worktree list --porcelain -z 2>/dev/null | awk -v RS='\0' '/^worktree / { print substr($0, 10); exit }'
+}
+
+# a shell may still be in the removed worktree; the hook of
+# shell/dev-helpers.bash moves it to the main tree recorded here. Only the last
+# 100 removals are kept
+record_removed_worktree() {
+	file="${HOME}/.cache/dev-helpers/removed-worktrees"
+
+	mkdir -p "${file%/*}" &&
+		printf '%s\t%s\n' "${1}" "${2}" >> "${file}" &&
+		tail -n 100 "${file}" > "${file}.$$" &&
+		mv "${file}.$$" "${file}" ||
+		{ rm -f "${file}.$$"; warning "Cannot record removed worktree ${1} in ${file}"; }
+}
+
+# git refuses to delete a branch that a worktree has checked out, so the
+# worktree lets go of it first: the main tree checks out the default branch, a
+# linked worktree is removed, which git refuses while it has uncommitted
+# changes. A worktree whose dir is gone is pruned. The run moves to the main
+# tree first, the current dir may be the worktree that goes
+release_branch() {
+	[ -z "${branch_worktree}" ] && return 0
+	if [ "${branch_worktree}" = "${main_dir}" ]; then
+		checkout_default_branch "${main_dir}"
+		return "${?}"
+	fi
+	if [ ! -d "${branch_worktree}" ]; then
+		git-color worktree prune
+		return "${?}"
+	fi
+	cd "${main_dir}" || fail "Failed to change to: ${main_dir}"
+	git-color worktree remove "${branch_worktree}" || {
+		error "Failed to remove worktree ${branch_worktree}"
+		return 1
+	}
+	record_removed_worktree "${branch_worktree}" "${main_dir}"
+	echo "Removed worktree ${branch_worktree}, the main tree is ${main_dir}" 1>&2
 }
 
 branch_name=""
@@ -181,10 +233,12 @@ if [ "${delete_mode}" -eq 1 ]; then
 		fail "No local branch found: ${branch_name}"
 	fi
 
-	current_branch="$(git branch --show-current)"
-	delete_current_branch=0
-	if [ "${branch_name}" = "${current_branch}" ]; then
-		delete_current_branch=1
+	branch_worktree="$(branch_worktree "${branch_name}")"
+	main_dir="$(main_tree)"
+	[ -z "${main_dir}" ] && fail "Failed to determine the main tree"
+	local_question="Delete local branch \"${branch_name}\"?"
+	if [ -n "${branch_worktree}" ] && [ "${branch_worktree}" != "${main_dir}" ] && [ -d "${branch_worktree}" ]; then
+		local_question="Delete local branch \"${branch_name}\" and its worktree \"${branch_worktree}\"?"
 	fi
 
 	upstream_branch="$(get_upstream_branch)"
@@ -197,7 +251,7 @@ if [ "${delete_mode}" -eq 1 ]; then
 			delete_remote=1
 		fi
 	else
-		if prompt-no-yes "Delete local branch \"${branch_name}\"?"; then
+		if prompt-no-yes "${local_question}"; then
 			delete_local=1
 		fi
 		if [ -n "${upstream_branch}" ] && is_remote_upstream "${upstream_branch}" && prompt-no-yes "Delete remote branch \"${upstream_branch}\"?"; then
@@ -206,9 +260,7 @@ if [ "${delete_mode}" -eq 1 ]; then
 	fi
 
 	if [ "${delete_local}" -eq 1 ]; then
-		if [ "${delete_current_branch}" -eq 1 ]; then
-			checkout_default_branch || exit "${?}"
-		fi
+		release_branch || exit 1
 		git-color branch -D "${branch_name}" || exit "${?}"
 	fi
 

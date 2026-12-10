@@ -217,14 +217,19 @@ Actions:
                           the one glab failed to create from it
   -a, --approve           approve the selected request
   -M, --merge             merge the selected request and delete its source
-                          branch; when it is checked out, switch to the
-                          target branch and pull it; in a linked worktree
-                          (see git-worktree) the worktree is removed once the
-                          run ends and the main tree takes the target branch
+                          branch; checked out in the main tree, the main tree
+                          switches to the target branch and pulls it; checked
+                          out in another linked worktree (see git-worktree),
+                          that worktree is removed and the main tree stays as
+                          it is; checked out in the linked worktree the run is
+                          in, that worktree is removed once the run ends and
+                          the main tree takes the target branch
   -C, --close             close the selected request, then ask whether to
-                          delete its source branch
+                          delete its source branch; a worktree that has it
+                          checked out is handled as for --merge, with the
+                          default branch as the target
   -D, --delete            delete the selected request (GitLab only), then ask
-                          whether to delete its source branch
+                          whether to delete its source branch, as for --close
   -m, --copy-message      copy a channel message for the selected request
   -i, --issue             create an issue from the selected request
       --feedback          print the comments and review feedback
@@ -1050,44 +1055,11 @@ delete_merged_branch() {
         || { error "Failed to delete branch ${source_branch}"; return 1; }
 }
 
-# a linked worktree, the ones git-worktree adds among them, has a git dir of its
-# own next to the common one of the main tree
-in_linked_worktree() {
-    local git_dir common_dir
-
-    git_dir="$(git rev-parse --path-format=absolute --git-dir 2>/dev/null)" || return 1
-    common_dir="$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || return 1
-    [ "${git_dir}" != "${common_dir}" ]
-}
-
-# the provider removed the source branch of a merged request, what is left of it
-# is the local branch. When it is checked out, the target branch takes its place.
-# Checked out in a linked worktree, the worktree goes instead and the main tree
-# takes the target branch, which waits for the end of the run, see
-# cleanup_merged_worktree. The default and the production branch are never
-# deleted
-cleanup_merged_branch() {
-    local json="${1}"
-    local source_branch target_branch default current
-
-    source_branch="$(jq -r '.source // empty' <<< "${json}")"
-    target_branch="$(jq -r '.target // empty' <<< "${json}")"
-    [ -z "${source_branch}" ] || [ "${source_branch}" = "-" ] && return 0
-    default="$(git-default 2>/dev/null)"
-    [ "${source_branch}" = "${default}" ] && return 0
-    [ -n "${prod_branch}" ] && [ "${source_branch}" = "${prod_branch}" ] && return 0
-    current="$(git branch --show-current 2>/dev/null)"
-    if [ "${current}" = "${source_branch}" ]; then
-        [ -z "${target_branch}" ] || [ "${target_branch}" = "-" ] && target_branch="${default}"
-        [ -z "${target_branch}" ] && { error "Failed to determine the target branch"; return 1; }
-        if in_linked_worktree; then
-            printf '%s\t%s\t%s\n' "$(git rev-parse --show-toplevel)" "${source_branch}" \
-                "${target_branch}" > "${WORKTREE_FILE}"
-            return 0
-        fi
-        switch_to_target_branch "${target_branch}" || return 1
-    fi
-    delete_merged_branch "${source_branch}"
+# the main tree of the repository the dir is in, the current dir by default; it
+# is always the first worktree git lists, -z keeps its path as it is
+main_tree_of() {
+    git -C "${1:-.}" worktree list --porcelain -z 2>/dev/null \
+        | awk -v RS='\0' '/^worktree / { print substr($0, 10); exit }'
 }
 
 # the shell the run started from, and any other, may still be in the removed
@@ -1103,6 +1075,74 @@ record_removed_worktree() {
         || { rm -f "${file}.$$"; warning "Failed to record removed worktree ${1} in ${file}"; }
 }
 
+# git refuses to remove a worktree with changes that are not committed, it stays
+# then, and so does its branch
+remove_worktree() {
+    local worktree="${1}" main_dir="${2}"
+
+    echo 1>&2
+    git-color -C "${main_dir}" worktree remove "${worktree}" 1>&2 \
+        || { error "Failed to remove worktree ${worktree}"; return 1; }
+    record_removed_worktree "${worktree}" "${main_dir}"
+    echo "Removed worktree ${worktree}, the main tree is ${main_dir}" 1>&2
+}
+
+# git refuses to delete a branch that a worktree has checked out, so the
+# worktree lets go of it first: the main tree takes the target branch and pulls
+# it, any other worktree (see git-worktree) is removed and the main tree stays
+# on its branch, it may hold other work. The worktree the run is in is removed
+# only once the run ends, see cleanup_merged_worktree, where the main tree takes
+# its place and the target branch, and the branch is deleted then; 2 is returned
+# for it. A worktree whose dir is gone is pruned
+release_branch() {
+    local branch="${1}" target="${2}"
+    local worktree here main_dir
+
+    worktree="$(branch_worktree "${branch}")"
+    [ -z "${worktree}" ] && return 0
+    main_dir="$(main_tree_of)"
+    [ -z "${main_dir}" ] && { error "Failed to determine the main tree"; return 1; }
+    if [ "${worktree}" != "${main_dir}" ] && [ ! -d "${worktree}" ]; then
+        git-color worktree prune 1>&2 \
+            || { error "Failed to prune worktree ${worktree}"; return 1; }
+        return 0
+    fi
+    here="$(git rev-parse --show-toplevel 2>/dev/null)"
+    if [ "${worktree}" = "${main_dir}" ] || [ "${worktree}" = "${here}" ]; then
+        [ -z "${target}" ] && { error "Failed to determine the target branch"; return 1; }
+    fi
+    if [ "${worktree}" = "${main_dir}" ]; then
+        ( cd "${main_dir}" 1>/dev/null && switch_to_target_branch "${target}" )
+        return "${?}"
+    fi
+    if [ "${worktree}" = "${here}" ]; then
+        printf '%s\t%s\t%s\n' "${worktree}" "${branch}" "${target}" > "${WORKTREE_FILE}"
+        return 2
+    fi
+    remove_worktree "${worktree}" "${main_dir}"
+}
+
+# the provider removed the source branch of a merged request, what is left of it
+# is the local branch, which release_branch frees from the worktree it is
+# checked out in. The default and the production branch are never deleted
+cleanup_merged_branch() {
+    local json="${1}"
+    local source_branch target_branch default rc
+
+    source_branch="$(jq -r '.source // empty' <<< "${json}")"
+    target_branch="$(jq -r '.target // empty' <<< "${json}")"
+    [ -z "${source_branch}" ] || [ "${source_branch}" = "-" ] && return 0
+    default="$(git-default 2>/dev/null)"
+    [ "${source_branch}" = "${default}" ] && return 0
+    [ -n "${prod_branch}" ] && [ "${source_branch}" = "${prod_branch}" ] && return 0
+    [ -z "${target_branch}" ] || [ "${target_branch}" = "-" ] && target_branch="${default}"
+    release_branch "${source_branch}" "${target_branch}"
+    rc="${?}"
+    [ "${rc}" -eq 2 ] && return 0
+    [ "${rc}" -ne 0 ] && return 1
+    delete_merged_branch "${source_branch}"
+}
+
 # the picker that merged, and every key it calls back with, still runs in the
 # worktree of the merged branch, and a shell started in a removed directory
 # complains on every call, so the worktree is only removed once the run ends.
@@ -1116,15 +1156,10 @@ cleanup_merged_worktree() {
     [ -s "${WORKTREE_FILE}" ] || return 0
     IFS=$'\t' read -r worktree source_branch target_branch < "${WORKTREE_FILE}"
     [ "$(git -C "${worktree}" branch --show-current 2>/dev/null)" = "${source_branch}" ] || return 0
-    # the main tree is always the first one git lists
-    main_dir="$(git -C "${worktree}" worktree list --porcelain | sed -n '1s/^worktree //p')"
+    main_dir="$(main_tree_of "${worktree}")"
     [ -z "${main_dir}" ] && { error "Failed to determine the main tree of ${worktree}"; return 1; }
     cd "${main_dir}" 1>/dev/null || { error "Failed to change to: ${main_dir}"; return 1; }
-    echo 1>&2
-    git-color worktree remove "${worktree}" 1>&2 \
-        || { error "Failed to remove worktree ${worktree}"; return 1; }
-    record_removed_worktree "${worktree}" "${main_dir}"
-    echo "Removed worktree ${worktree}, the main tree is ${main_dir}" 1>&2
+    remove_worktree "${worktree}" "${main_dir}" || return 1
     switch_to_target_branch "${target_branch}" || return 1
     delete_merged_branch "${source_branch}"
 }
@@ -1617,18 +1652,19 @@ item_remote() {
 
 delete_source_branch() {
     local source_branch="${1}"
-    local remote default current
+    local remote default
     local rc=0
 
     remote="$(item_remote)"
     default="$(git-default 2>/dev/null)"
     if git show-ref --verify --quiet "refs/heads/${source_branch}"; then
-        current="$(git branch --show-current 2>/dev/null)"
-        if [ "${current}" = "${source_branch}" ]; then
-            [ -z "${default}" ] && { error "Failed to determine the default branch"; return 1; }
-            git-color checkout "${default}" 1>&2 || { error "Failed to check out ${default}"; return 1; }
-        fi
-        git-color branch -D "${source_branch}" 1>&2 || rc=1
+        release_branch "${source_branch}" "${default}"
+        case "${?}" in
+            0) git-color branch -D "${source_branch}" 1>&2 || rc=1 ;;
+            # the worktree the run is in goes at its end, the branch with it
+            2) ;;
+            *) rc=1 ;;
+        esac
     fi
     if git ls-remote --exit-code --heads "${remote}" "${source_branch}" >/dev/null 2>&1; then
         git-color push "${remote}" --delete "${source_branch}" 1>&2 || rc=1

@@ -33,7 +33,8 @@ __dh_complete_alias gwdel git-worktree delete  # ... calling it with leading wor
 The shell integration (`shell/dev-helpers.bash`), installed to
 `/usr/local/share/dev-helpers`, adds a hook to `PROMPT_COMMAND`. A command can
 not change the directory of the shell that started it, so a shell left in a
-worktree that [git-mr](#git-mr) or [git-worktree](#git-worktree) removed is moved
+worktree that [git-mr](#git-mr), [git-branch](#git-branch) or
+[git-worktree](#git-worktree) removed is moved
 at its next prompt: to the main tree recorded at the removal (the same
 subdirectory when it exists there), else to the main tree a worktree under
 `$WORKSPACE_WORKTREE` mirrors (under `$WORKSPACE`, or under `$HOME` for one below
@@ -175,7 +176,11 @@ git-blame [--print] [-q <query>] [-r <ref>] [-L <range>] [-w] [-M] [-C] \
 ```
 
 ### git-branch
-Create/checkout a branch, or delete/reset/backup it (with confirmation).
+Create/checkout a branch, or delete/reset/backup it (with confirmation). A
+branch to delete that a worktree has checked out is freed first: the main tree
+checks out the default branch, a linked worktree is removed (with the
+[shell integration](#install), a shell left in it moves to the main tree). A
+worktree with uncommitted changes is kept, and so is the branch.
 ```bash
 git-branch [--delete] [--reset] [--backup] [-y|--yes] [BRANCH_NAME]
 ```
@@ -487,11 +492,15 @@ rendering). Closing and deleting a request ask whether its source branch should
 be deleted locally and on the remote as well; deleting a request is GitLab only,
 because the GitHub API can not delete a pull request. Merging deletes the
 source branch on the remote (GitHub `--delete-branch`, GitLab
-`--remove-source-branch`) and locally; when it is checked out, the target branch
-is checked out instead and pulled with [git-pull](#git-pull). Checked out in a
-linked worktree, such as one [git-worktree](#git-worktree) adds, the worktree is
-removed once the run ends and the main tree takes the target branch instead; a
-worktree with uncommitted changes is kept. The path of the main tree is
+`--remove-source-branch`) and locally; when the main tree has it checked out,
+the target branch is checked out there instead and pulled with
+[git-pull](#git-pull). Checked out in a linked worktree, such as one
+[git-worktree](#git-worktree) adds, that worktree is removed and the main tree
+stays as it is; the worktree the run is in is removed only once the run ends,
+and the main tree then takes the target branch in its place. A
+worktree with uncommitted changes is kept, and so is its branch. Deleting the
+source branch after closing or deleting a request does the same, with the
+default branch as the target. The path of the main tree is
 printed, and with the [shell integration](#install) the shell changes into it at
 its next prompt; without it the shell stays in the removed directory. An auto-merge
 keeps the local branch, nothing is merged yet. `-n` shows one request
@@ -666,7 +675,8 @@ git-reset-all
 ```
 
 ### git-rm-branches
-Delete all local branches except the default branch.
+Delete all local branches except the default branch. Branches that a worktree
+has checked out are kept, the current one included.
 ```bash
 git-rm-branches [-f|--force]
 ```

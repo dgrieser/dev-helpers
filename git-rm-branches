@@ -8,6 +8,7 @@ usage() {
 usage: $(basename "${0}") [OPTIONS]
 
 Delete all local branches except the default branch, e.g. "master" or "main".
+Branches that a worktree has checked out, the current one included, are kept.
 
 Options:
     -h, --help    Display this help message.
@@ -36,7 +37,15 @@ if [ "${force}" -eq 0 ]; then
 fi
 
 default_branch="$(git-default)" || exit 1
-local_branches="$(git -c color.ui=false branch | grep -v "${default_branch}")"
-[ -n "${local_branches}" ] && echo "${local_branches}" | xargs git-color --color=always branch -D
+# git refuses to delete a branch that a worktree has checked out, the current
+# one included; those are kept
+local_branches="$(git -c color.ui=false for-each-ref \
+    --format='%(refname:lstrip=2)%09%(worktreepath)' refs/heads \
+    | awk -F '\t' -v keep="${default_branch}" '$1 != keep && $2 == "" { print $1 }')"
+kept_branches="$(git -c color.ui=false for-each-ref \
+    --format='%(refname:lstrip=2)%09%(worktreepath)' refs/heads \
+    | awk -F '\t' -v keep="${default_branch}" '$1 != keep && $2 != "" { print $1 " (" $2 ")" }')"
+[ -n "${kept_branches}" ] && printf 'Kept, checked out in a worktree:\n%s\n' "${kept_branches}" 1>&2
+[ -n "${local_branches}" ] && printf '%s\n' "${local_branches}" | xargs -r -d '\n' git-color --color=always branch -D
 
 exit 0
