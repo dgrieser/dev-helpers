@@ -745,7 +745,8 @@ channel_message() {
 
     json="$(item_json "${n}")"
     [ -z "${json}" ] && { error "Failed to read $(item_ref "${n}")"; return 1; }
-    message="$(jq -r '"@hier *" + .title + "* (`" + .source + "` → `" + .target + "`)\n" + .url' <<< "${json}")"
+    # markdown: the title is escaped, so its own *, _ or ` do not break the bold
+    message="$(jq -r '"@hier **" + (.title | gsub("(?<c>[\\\\`*_~\\[\\]<>|#])"; "\\\(.c)")) + "** (`" + .source + "` → `" + .target + "`)\n" + .url' <<< "${json}")"
     [ -z "${message}" ] && { error "Failed to build the channel message"; return 1; }
     printf '%s' "${message}"
 }
