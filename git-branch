@@ -13,9 +13,11 @@ Create, delete, or reset a Git branch.
 
 Options:
   -D, --delete          Delete BRANCH_NAME, or infer the current branch if omitted
-                        Also delete its upstream remote branch if defined
+                        Also delete its upstream remote branch if defined and of the same name
                         If the main tree has it checked out, check out the default branch there first
                         If a linked worktree has it checked out, remove that worktree first
+                        A worktree with uncommitted changes is removed only after a second
+                        confirmation, never with --yes
   -R, --reset           Reset hard to the current branch upstream, or BRANCH_NAME upstream
   -B, --backup          Backup the current branch into a new backup branch
   -y, --yes             Run without prompting
@@ -110,10 +112,14 @@ record_removed_worktree() {
 		{ rm -f "${file}.$$"; warning "Cannot record removed worktree ${1} in ${file}"; }
 }
 
+has_uncommitted_changes() {
+	[ -n "$(command git -C "${1}" status --porcelain --untracked-files=all 2>/dev/null)" ]
+}
+
 # git refuses to delete a branch that a worktree has checked out, so the
 # worktree lets go of it first: the main tree checks out the default branch, a
-# linked worktree is removed, which git refuses while it has uncommitted
-# changes. A worktree whose dir is gone is pruned. The run moves to the main
+# linked worktree is removed, with its uncommitted changes only when the user
+# agreed to discard them. A worktree whose dir is gone is pruned. The run moves to the main
 # tree first, the current dir may be the worktree that goes
 release_branch() {
 	[ -z "${branch_worktree}" ] && return 0
@@ -126,7 +132,9 @@ release_branch() {
 		return "${?}"
 	fi
 	cd "${main_dir}" || fail "Failed to change to: ${main_dir}"
-	git-color worktree remove "${branch_worktree}" || {
+	force=()
+	[ "${worktree_dirty}" -eq 1 ] && force=(--force)
+	git-color worktree remove "${force[@]}" "${branch_worktree}" || {
 		error "Failed to remove worktree ${branch_worktree}"
 		return 1
 	}
@@ -237,11 +245,24 @@ if [ "${delete_mode}" -eq 1 ]; then
 	main_dir="$(main_tree)"
 	[ -z "${main_dir}" ] && fail "Failed to determine the main tree"
 	local_question="Delete local branch \"${branch_name}\"?"
+	worktree_dirty=0
 	if [ -n "${branch_worktree}" ] && [ "${branch_worktree}" != "${main_dir}" ] && [ -d "${branch_worktree}" ]; then
 		local_question="Delete local branch \"${branch_name}\" and its worktree \"${branch_worktree}\"?"
+		if has_uncommitted_changes "${branch_worktree}"; then
+			# --yes never discards uncommitted changes, only an explicit answer does
+			[ "${assume_yes}" -eq 1 ] &&
+				fail "Worktree ${branch_worktree} has uncommitted changes, run without --yes to discard them"
+			worktree_dirty=1
+		fi
 	fi
 
+	# a branch created from a base such as origin/main may track that base; its
+	# upstream is then not a branch of its own, so it is never offered for deletion
 	upstream_branch="$(get_upstream_branch)"
+	if [ -n "${upstream_branch}" ] && [ "${upstream_branch#*/}" != "${branch_name}" ]; then
+		echo "Keeping remote branch \"${upstream_branch}\": it is not the remote branch of \"${branch_name}\"" 1>&2
+		upstream_branch=""
+	fi
 
 	delete_local=0
 	delete_remote=0
@@ -251,7 +272,10 @@ if [ "${delete_mode}" -eq 1 ]; then
 			delete_remote=1
 		fi
 	else
-		if prompt-no-yes "${local_question}"; then
+		# a dirty worktree takes a second answer, the first one may be a habit
+		if prompt-no-yes "${local_question}" &&
+			{ [ "${worktree_dirty}" -eq 0 ] ||
+				prompt-no-yes "Worktree \"${branch_worktree}\" has uncommitted changes. Discard them?"; }; then
 			delete_local=1
 		fi
 		if [ -n "${upstream_branch}" ] && is_remote_upstream "${upstream_branch}" && prompt-no-yes "Delete remote branch \"${upstream_branch}\"?"; then

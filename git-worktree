@@ -492,7 +492,7 @@ add_worktree() {
     mkdir -p "$(dirname "${target}")" ||
         fail "Cannot create parent dir for target: ${target}"
     if [ "${create_branch}" = "1" ]; then
-        git -C "${workdir}" worktree add --force --quiet -b "${branch}" "${target}" "${base}" >/dev/null ||
+        git -C "${workdir}" worktree add --force --quiet --no-track -b "${branch}" "${target}" "${base}" >/dev/null ||
             fail "git worktree add failed"
     else
         git -C "${workdir}" worktree add --force --quiet "${target}" "${branch}" >/dev/null ||
