@@ -33,8 +33,8 @@ KEYS="esc,ctrl-c,ctrl-d,enter"
 EXEC_KEYS="ctrl-l"
 SILENT_KEYS="ctrl-o,ctrl-y"
 RELOAD_KEYS="tab,ctrl-r,alt-x"
-KEY_DESCS="enter:jobs,tab:running only,ctrl-r:refresh,ctrl-y:copy url,ctrl-o:open,ctrl-l:logs,alt-x:retry"
-KEY_DESCS_HELP="enter jobs, tab running only, ctrl-r refresh, ctrl-y copy url, ctrl-o open, ctrl-l logs, alt-x retry"
+KEY_DESCS="enter:jobs,tab:running only,ctrl-r:refresh,ctrl-y:copy url,ctrl-o:open,ctrl-l:logs,alt-s:on success,alt-x:retry"
+KEY_DESCS_HELP="enter jobs, tab running only, ctrl-r refresh, ctrl-y copy url, ctrl-o open, ctrl-l logs, alt-s on success, alt-x retry"
 
 # the jobs of a pipeline, opened with enter: the log pager gets the terminal
 # handed over, the browser and the clipboard are silent, esc returns to the
@@ -43,8 +43,8 @@ JOBS_KEYS="esc,ctrl-c,ctrl-d"
 JOBS_EXEC_KEYS="enter"
 JOBS_SILENT_KEYS="ctrl-o,ctrl-y"
 JOBS_RELOAD_KEYS="alt-x"
-JOBS_KEY_DESCS="enter:log,ctrl-y:copy url,ctrl-o:open,alt-x:retry,esc:back"
-JOBS_KEY_DESCS_HELP="enter log, ctrl-y copy url, ctrl-o open, alt-x retry, esc back"
+JOBS_KEY_DESCS="enter:log,ctrl-y:copy url,ctrl-o:open,alt-s:on success,alt-x:retry,esc:back"
+JOBS_KEY_DESCS_HELP="enter log, ctrl-y copy url, ctrl-o open, alt-s on success, alt-x retry, esc back"
 
 # the statuses the pipelines of a commit may end in for --exit-on-success to
 # count them as a success, as long as one of them actually succeeded
@@ -81,6 +81,11 @@ GitHub reruns every job of a workflow run.
 the ref succeeded, with exit code 0; in the jobs picker it is the commit of the
 pipeline the jobs belong to. A pipeline that fails leaves the picker open, so it
 can be looked into and retried, and leaving it by hand exits non-zero.
+
+alt-s in either picker chooses what happens on success. Close the picker
+alone, or close and run git-tag, git-pr or a custom Bash command in the current
+checkout. Press alt-s again to change the choice. Esc cancels the menu.
+Leaving the picker by hand never runs the command.
 
 COMMAND
     status                  show CI pipeline status for a ref
@@ -603,6 +608,7 @@ state_filter_label() {
 print_footer() {
     local text=""
 
+    print_success_label
     [ -n "${grep_pattern}" ] && text="grep ${grep_pattern}"
     if [ "${#var_specs[@]}" -gt 0 ]; then
         [ -n "${text}" ] && text="${text} · "
@@ -768,6 +774,7 @@ print_jobs() {
 print_jobs_footer() {
     local pid ref status
 
+    print_success_label
     pid="$(jq -r '.id // "-"' <<< "${jobs_pipeline_json}")"
     ref="$(jq -r '.ref // "-"' <<< "${jobs_pipeline_json}")"
     status="$(jq -r "${JQ_STATUS_COLOR}"'.status | colored' <<< "${jobs_pipeline_json}")"
@@ -1028,10 +1035,65 @@ commit_pipelines_state() {
     ' <<< "${json}"
 }
 
+# An empty action file means close only. Without a file the caller decides
+# whether to close on success.
+watching_success() {
+    [ "${exit_on_success}" -eq 1 ] || [ -f "${success_file}.action" ]
+}
+
+print_success_label() {
+    local command=""
+
+    watching_success || return 0
+    [ -s "${success_file}.action" ] && command="$(<"${success_file}.action")"
+    printf '%son success: %s%s · ' "${C_ID}" "${command:-close}" "${C_RESET}"
+}
+
+choose_success_action() {
+    local current="" choice default=stay
+    local options=()
+
+    if [ "${exit_on_success}" -eq 0 ]; then
+        options+=("stay=Keep open")
+    fi
+    options+=("close=Close only" "git-tag=New tag (git-tag)"
+              "git-pr=Open git-pr" "custom=Custom Bash command")
+    if watching_success; then
+        [ -s "${success_file}.action" ] && current="$(<"${success_file}.action")"
+        case "${current}" in
+            "") default=close ;;
+            git-tag|git-pr) default="${current}" ;;
+            *) default=custom ;;
+        esac
+    fi
+    choice="$(prompt-select --prompt "On success:" --default "${default}" \
+        --no-abort-message "${options[@]}")" || return 0
+    case "${choice}" in
+        stay) rm -f "${success_file}.action"; return ;;
+        close) choice="" ;;
+        git-tag|git-pr) ;;
+        custom)
+            [ "${default}" = custom ] || current=""
+            choice="$(prompt-input --complete --prompt "Run after close:" \
+                --prefill "${current}" --no-abort-message </dev/null)" || return 0
+            [[ "${choice}" =~ [^[:space:]] ]] || return 0
+            ;;
+        *) return 1 ;;
+    esac
+    printf '%s' "${choice}" > "${success_file}.action"
+}
+
 # the jobs view lists one pipeline, so the pipelines of its commit are asked for
 # separately: the ones of its ref, the other workflows of the push on GitHub
 jobs_commit_state() {
     local jobs_ref sha json
+
+    # A queued action belongs to the original watch. Looking at an older
+    # successful pipeline must not trigger it while the push is still running.
+    if [ -n "${GIT_PIPE_PARENT_ID:-}" ] && [ -f "${success_file}.action" ]; then
+        "${0}" --id "${GIT_PIPE_PARENT_ID}" --watch-state
+        return
+    fi
 
     jobs_ref="$(jq -r '.ref // empty' <<< "${jobs_pipeline_json}")"
     sha="$(jq -r '.sha // empty' <<< "${jobs_pipeline_json}")"
@@ -1041,21 +1103,18 @@ jobs_commit_state() {
     ref="${jobs_ref}" commit_pipelines_state "${json}" "${sha}"
 }
 
-# every reload of a view run with --exit-on-success writes down where the commit
-# it watches stands, for the result event to read back, see pick_pipelines
+# Each reload records the watched commit's state for the result event.
 record_commit_state() {
     local state="${1}"
 
-    [ "${exit_on_success:-0}" -eq 1 ] || return 0
     printf '%s\n' "${state}" > "${CHECK_FILE}"
 }
 
-# fired by every result of the picker, a typed query included, so it only reads
-# back what the last reload found: a success ends the picker as if a key had
-# been pressed, and the file tells the run that started it why
+# A typed query fires this too. Only the key handler that actually closes
+# the picker marks the run successful.
 success_check() {
-    [ "$(cat "${CHECK_FILE}" 2>/dev/null)" = "success" ] || return 0
-    : > "${success_file}"
+    watching_success || return 0
+    [ -s "${CHECK_FILE}" ] && [ "$(<"${CHECK_FILE}")" = success ] || return 0
     printf 'print(success)+accept'
 }
 
@@ -1102,7 +1161,7 @@ handle_key() {
             exit 255
             ;;
         success)
-            # --exit-on-success saw the pipelines of the commit succeed
+            : > "${success_file}"
             exit 1
             ;;
     esac
@@ -1116,7 +1175,7 @@ handle_key() {
             # where this run looks for it
             local jobs_args=()
             [ "${exit_on_success}" -eq 1 ] && jobs_args+=("--exit-on-success")
-            PROJECT_ID="${PROJECT_ID:-}" GIT_PIPE_SUCCESS_FILE="${success_file}" \
+            PROJECT_ID="${PROJECT_ID:-}" GIT_PIPE_SUCCESS_FILE="${success_file}" GIT_PIPE_PARENT_ID="${id}" \
                 "${0}" --jobs "${pid}" --watch "${watch_seconds}" "${jobs_args[@]}" || exit 0
             exit 1
             ;;
@@ -1155,7 +1214,11 @@ handle_jobs_key() {
             # back to the pipeline list this view was opened from
             exit 255
             ;;
-        ctrl-c|ctrl-d|success)
+        success)
+            : > "${success_file}"
+            exit 1
+            ;;
+        ctrl-c|ctrl-d)
             exit 1
             ;;
     esac
@@ -1185,6 +1248,10 @@ handle_jobs_key() {
 }
 
 write_state() {
+    if [ -z "${success_file}" ]; then
+        success_dir="$(mktemp -d "/tmp/${APP_NAME}.XXXXXXXX")" || fail "failed to create picker directory"
+        success_file="${success_dir}/success"
+    fi
     {
         printf 'provider=%q\n' "${provider}"
         printf 'remote_repository=%q\n' "${remote_repository}"
@@ -1550,15 +1617,16 @@ filter_active() {
     fi
 }
 
-# the actions of the result event: the preview keeps up with every reload of the
-# list, and --exit-on-success ends the picker once a reload found the pipelines
-# of the commit succeeded
-result_bind() {
-    local actions=()
+# Unlike keys that act on a row, alt-s must work even when a filter hides
+# every result. Reload to update the footer and check for success right away.
+picker_binds() {
+    local print_mode="${1}" callback="${APP_NAME} --id ${id}" actions=()
+
+    printf -- '--bind=alt-s:execute(%s --choose-success >/dev/tty)+reload-sync(%s %s)\n' \
+        "${callback}" "${callback}" "${print_mode}"
 
     [ "${refresh}" -eq 1 ] && actions+=("refresh-preview")
-    [ "${exit_on_success}" -eq 1 ] && actions+=("transform(${APP_NAME} --id ${id} --success-check)")
-    [ "${#actions[@]}" -eq 0 ] && return 0
+    actions+=("transform(${callback} --success-check)")
     local IFS='+'
     printf -- '--bind=result:%s\n' "${actions[*]}"
 }
@@ -1573,7 +1641,7 @@ pick_pipelines() {
                     "--watch-delay" "${WATCH_FIRST_DELAY}"
                     "--watch-while" "${APP_NAME} --id ${id} --active")
     fi
-    mapfile -t refresh_bind < <(result_bind)
+    mapfile -t refresh_bind < <(picker_binds --print)
 
     fzf-with-header --key-command "${APP_NAME} --id ${id} --key" \
                     --key-descriptions "${KEY_DESCS}" \
@@ -1602,7 +1670,7 @@ pick_jobs() {
         watch_args=("--watch" "${watch_seconds}"
                     "--watch-while" "${APP_NAME} --id ${id} --active")
     fi
-    mapfile -t refresh_bind < <(result_bind)
+    mapfile -t refresh_bind < <(picker_binds --jobs-print)
 
     fzf-with-header --key-command "${APP_NAME} --id ${id} --jobs-key" \
                     --key-descriptions "${JOBS_KEY_DESCS}" \
@@ -1764,8 +1832,8 @@ while [ "${#}" -gt 0 ]; do
             [ -z "${1:-}" ] && error "Missing sha argument" && usage
             watch_sha="${1}"
             ;;
-        --success-check)
-            mode="success-check"
+        --success-check|--choose-success|--watch-state)
+            mode="${1#--}"
             ;;
         --id)
             shift
@@ -1876,12 +1944,11 @@ USERS_FILE="/tmp/${APP_NAME}-${id}.users"
 # both fetched once and dropped by ctrl-r
 TAGS_FILE="/tmp/${APP_NAME}-${id}.tags"
 TAGPIPES_FILE="/tmp/${APP_NAME}-${id}.tagpipes"
-# where the commit a view run with --exit-on-success watches stands, and the file
-# saying it succeeded; a jobs view opened from the pipeline list leaves the
-# latter where the list looks for it
+# Each view records its own last check. Both share the command and success
+# marker in a private directory owned by the outer picker.
 CHECK_FILE="/tmp/${APP_NAME}-${id}.check"
-SUCCESS_FILE="/tmp/${APP_NAME}-${id}.success"
-success_file="${GIT_PIPE_SUCCESS_FILE:-${SUCCESS_FILE}}"
+success_dir=""
+success_file="${GIT_PIPE_SUCCESS_FILE:-}"
 
 # --key, --preview and --print are called by the picker with the id of the run
 # that produced the result set; reuse its state and cached pipelines or jobs
@@ -1899,11 +1966,16 @@ if [ "${id_given}" -eq 1 ] && [ -f "${STATE_FILE}" ] && [ -f "${JSON_FILE}" ]; t
             # the jobs of a pipeline can all be done while it, or another
             # pipeline of its commit, is still running; --exit-on-success
             # waits for those as well
-            [ -n "${jobs_pipeline_id}" ] && [ "${exit_on_success}" -eq 1 ] \
+            [ -n "${jobs_pipeline_id}" ] && watching_success \
                 && [ "$(cat "${CHECK_FILE}" 2>/dev/null)" = "running" ] && exit 0
             # the cached list is the one of the view that asked, pipelines or jobs
             has_active "$(cat "${JSON_FILE}")"
             exit $?
+            ;;
+        choose-success)
+            choose_success_action
+            resume_watching
+            exit 0
             ;;
         success-check)
             success_check
@@ -1920,7 +1992,7 @@ if [ "${id_given}" -eq 1 ] && [ -f "${STATE_FILE}" ] && [ -f "${JSON_FILE}" ]; t
             show_jobs "${preview_id}"
             exit 0
             ;;
-        print)
+        print|watch-state)
             need_cmd k-format
             pipelines=""
             # every reload refetches, so a pipeline that started after the picker
@@ -1932,8 +2004,11 @@ if [ "${id_given}" -eq 1 ] && [ -f "${STATE_FILE}" ] && [ -f "${JSON_FILE}" ]; t
                 [ -n "${pipelines}" ] && printf '%s\n' "${pipelines}" > "${JSON_FILE}"
             fi
             [ -z "${pipelines}" ] && pipelines="$(cat "${JSON_FILE}")"
-            [ "${exit_on_success}" -eq 1 ] \
-                && record_commit_state "$(commit_pipelines_state "${pipelines}" "${watch_sha}")"
+            if [ "${mode}" = watch-state ]; then
+                commit_pipelines_state "${pipelines}" "${watch_sha}"
+                exit $?
+            fi
+            watching_success && record_commit_state "$(commit_pipelines_state "${pipelines}" "${watch_sha}")"
             print_pipelines "$(filter_active "${pipelines}")"
             exit 0
             ;;
@@ -1958,7 +2033,7 @@ if [ "${id_given}" -eq 1 ] && [ -f "${STATE_FILE}" ] && [ -f "${JSON_FILE}" ]; t
                 [ -n "${jobs}" ] && printf '%s\n' "${jobs}" > "${JSON_FILE}"
             fi
             [ -z "${jobs}" ] && jobs="$(cat "${JSON_FILE}")"
-            [ "${exit_on_success}" -eq 1 ] && record_commit_state "$(jobs_commit_state)"
+            watching_success && record_commit_state "$(jobs_commit_state)"
             print_jobs "${jobs}"
             exit 0
             ;;
@@ -1966,7 +2041,7 @@ if [ "${id_given}" -eq 1 ] && [ -f "${STATE_FILE}" ] && [ -f "${JSON_FILE}" ]; t
 fi
 
 case "${mode}" in
-    key|preview|active|footer|success-check|jobs-key|jobs-preview|jobs-print|jobs-footer)
+    key|preview|active|footer|success-check|choose-success|watch-state|jobs-key|jobs-preview|jobs-print|jobs-footer)
         fail "no cached pipeline result for id ${id}"
         ;;
 esac
@@ -2014,22 +2089,25 @@ fi
 
 [ "${provider}" = "gitlab" ] && project_id >/dev/null
 
-trap 'rm -f "${STATE_FILE}" "${JSON_FILE}" "${FILTER_FILE}" "${USERS_FILE}" "${TAGS_FILE}" "${TAGPIPES_FILE}" "${CHECK_FILE}" "${SUCCESS_FILE}"' EXIT
+cleanup() {
+    rm -f "${STATE_FILE}" "${JSON_FILE}" "${FILTER_FILE}" "${USERS_FILE}" "${TAGS_FILE}" "${TAGPIPES_FILE}" "${CHECK_FILE}"
+    if [ -n "${success_dir}" ]; then
+        rm -f "${success_file}" "${success_file}.action"
+        rmdir "${success_dir}"
+    fi
+}
+trap cleanup EXIT
 
-# With --exit-on-success only a success exits 0: a picker left by hand exits 1
-# unless it ended with an error of its own. A jobs view opened from the pipeline
-# list keeps its exit codes, the list tells them apart itself.
-success_exit_code() {
+# Only the outer picker runs the command, once fzf has released the terminal.
+# A jobs view opened from the list keeps its back/quit exit codes.
+finish_picker() {
     local rc="${1}"
 
-    [ "${exit_on_success}" -eq 1 ] || { printf '%s\n' "${rc}"; return 0; }
-    [ -n "${GIT_PIPE_SUCCESS_FILE:-}" ] && { printf '%s\n' "${rc}"; return 0; }
-    if [ -e "${success_file}" ]; then
-        printf '0\n'
-    elif [ "${rc}" -eq 0 ]; then
-        printf '1\n'
-    else
-        printf '%s\n' "${rc}"
+    [ -n "${success_dir}" ] && watching_success || return "${rc}"
+    [ "${rc}" -eq 0 ] || return "${rc}"
+    [ -e "${success_file}" ] || return 1
+    if [ -s "${success_file}.action" ]; then
+        bash -- "${success_file}.action"
     fi
 }
 
@@ -2054,7 +2132,8 @@ if [ -n "${jobs_pipeline_id}" ]; then
         printf '%s\n' "${jobs}" > "${JSON_FILE}"
         write_state
         pick_jobs
-        exit_code="$(success_exit_code "$?")"
+        finish_picker "$?"
+        exit_code=$?
     fi
     if [ "${cded}" -eq 1 ]; then
         cd - &> /dev/null || fail "failed to return to previous directory"
@@ -2089,7 +2168,8 @@ else
     printf '%s\n' "${pipelines}" > "${JSON_FILE}"
     write_state
     pick_pipelines "${pipelines}"
-    exit_code="$(success_exit_code "$?")"
+    finish_picker "$?"
+    exit_code=$?
 fi
 # without the picker there is nothing to wait in, the pipelines of the commit
 # either succeeded already or they did not
