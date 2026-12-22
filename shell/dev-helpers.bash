@@ -5,37 +5,47 @@
 #
 # git-mr and git-worktree remove worktrees that a shell may still be in, and a
 # command cannot change the directory of the shell that started it. Before each
-# prompt __dh_fix_cwd moves a shell whose directory is gone to the main tree the
-# worktree was recorded with when it was removed, else to the main tree a
-# mirrored worktree under WORKSPACE_WORKTREE belongs to, under WORKSPACE or
-# HOME, else to the nearest directory that still exists.
+# prompt __dh_fix_cwd finds the main tree from the removal record or the
+# mirrored path, then returns to the default branch unless git-mr already
+# chose a target. Otherwise it uses the nearest directory that still exists.
 
 __dh_removed_worktrees_file="${HOME}/.cache/dev-helpers/removed-worktrees"
 
-# prints where in the main tree recorded for the removed worktree holding ${1}
-# the shell belongs: the same subdirectory, or the nearest one that exists
+# Prefer the default branch's worktree, preserving the subdirectory when
+# possible. If switching is unsafe, the main tree is still a usable cwd.
+__dh_default_dir() {
+    local tree="${1}" dir
+
+    if [ "${3:-}" != keep-branch ] && [ -d "${tree}/.git" ]; then
+        tree="$(builtin cd -- "${tree}" && git-checkout --default-worktree)" || tree="${1}"
+    fi
+    dir="${tree}${2}"
+    while [ ! -d "${dir}" ] && [ "${dir}" != "${tree}" ]; do
+        dir="${dir%/*}"
+    done
+    [ -d "${dir}" ] || return 1
+    printf '%s\n' "${dir}"
+}
+
+# Look up the main tree recorded for the removed worktree holding ${1}.
 __dh_recorded_main_tree() {
-    local worktree main_tree found_worktree found_main_tree dir
+    local worktree main_tree mode found_worktree found_main_tree found_mode
 
     [ -f "${__dh_removed_worktrees_file}" ] || return 1
     # newer lines come later, so the last match wins
-    while IFS=$'\t' read -r worktree main_tree; do
+    while IFS=$'\t' read -r worktree main_tree mode; do
         [ -n "${worktree}" ] && [ -n "${main_tree}" ] || continue
         case "${1}" in
             "${worktree}"|"${worktree}"/*)
                 found_worktree="${worktree}"
                 found_main_tree="${main_tree}"
+                found_mode="${mode}"
                 ;;
         esac
     done < "${__dh_removed_worktrees_file}"
     [ -n "${found_main_tree}" ] || return 1
 
-    dir="${found_main_tree}${1#"${found_worktree}"}"
-    while [ ! -d "${dir}" ] && [ "${dir}" != "${found_main_tree}" ]; do
-        dir="${dir%/*}"
-    done
-    [ -d "${dir}" ] || return 1
-    printf '%s\n' "${dir}"
+    __dh_default_dir "${found_main_tree}" "${1#"${found_worktree}"}" "${found_mode}"
 }
 
 # prints the main tree of the mirrored worktree holding ${1}:
@@ -67,14 +77,14 @@ __dh_mirrored_main_tree() {
 
     while :; do
         if [ -d "${source_root}/${rel}/.git" ]; then
-            printf '%s\n' "${source_root}/${rel}"
+            __dh_default_dir "${source_root}/${rel}" ""
             return 0
         fi
         [[ "${rel}" == */* ]] || break
         rel="${rel%/*}"
     done
     [ -d "${source_root}/.git" ] || return 1
-    printf '%s\n' "${source_root}"
+    __dh_default_dir "${source_root}" ""
 }
 
 __dh_fix_cwd() {
@@ -102,6 +112,19 @@ __dh_fix_cwd() {
         printf '%s is gone, changed to %s\n' "${OLDPWD}" "${dir}" 1>&2
     return "${status}"
 }
+
+# Only the calling shell can follow a switch to another worktree. Capture
+# the destination on fd 3 and leave the command's usual output on fd 4.
+git-track-branches() {
+    local dir status=0
+
+    __dh_fix_cwd
+    dir="$(DEV_HELPERS_TRACK_CWD=1 command git-track-branches "$@" 3>&1 1>&4)" || status=$?
+    if [ -n "${dir}" ]; then
+        builtin cd -- "${dir}" || return 1
+    fi
+    return "${status}"
+} 4>&1
 
 # first, so that the prompt looks at the directory the shell ends up in
 if [[ "${PROMPT_COMMAND@a}" == *a* ]]; then

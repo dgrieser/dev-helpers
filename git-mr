@@ -1068,12 +1068,13 @@ main_tree_of() {
 
 # the shell the run started from, and any other, may still be in the removed
 # worktree; the hook of shell/dev-helpers.bash moves them to the main tree
-# recorded here. Only the last 100 removals are kept
+# recorded here. Mark it to keep the merge target selected by this command.
+# Only the last 100 removals are kept
 record_removed_worktree() {
     local file="${HOME}/.cache/dev-helpers/removed-worktrees"
 
     mkdir -p "${file%/*}" \
-        && printf '%s\t%s\n' "${1}" "${2}" >> "${file}" \
+        && printf '%s\t%s\tkeep-branch\n' "${1}" "${2}" >> "${file}" \
         && tail -n 100 "${file}" > "${file}.$$" \
         && mv "${file}.$$" "${file}" \
         || { rm -f "${file}.$$"; warning "Failed to record removed worktree ${1} in ${file}"; }

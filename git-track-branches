@@ -11,12 +11,13 @@ usage() {
 usage: ${APP_NAME} [OPTIONS]
 
 Track all remote branches
+If the current upstream disappeared, update the default branch in its worktree.
 
 Options:
     -h, --help              Show this help
     -a, --max-age <days>    only track branches with commits newer than
                             <days> days (default ${MAX_AGE_DEFAULT}, 0 for no limit)
-    -C, --clear             Clear local branches which don't exist on remote
+    -C, --clear             Clear merged local branches whose upstream is gone
 EOF
     exit 1
 }
@@ -50,7 +51,28 @@ done
 cutoff=0
 [ "${max_age}" -gt 0 ] && cutoff=$(( $(date +%s) - max_age * 86400 ))
 
-git-color pull --all || fail "No git repo?"
+root="$(git rev-parse --show-toplevel)" || fail "Not a git repo?"
+cd -- "${root}" || exit 1
+
+# Pull fails before it can integrate anything if the configured merge ref is
+# gone. Prune first so that a stale remote-tracking ref cannot hide that.
+git-color fetch --all --prune || fail "Fetch failed"
+current="$(git branch --show-current)" || exit 1
+if [ -n "${current}" ] &&
+    [ "$(git branch --list --format='%(upstream:track)' -- "${current}")" = '[gone]' ] &&
+    [ "$(git config --get "branch.${current}.remote")" != . ]; then
+    target="$(git-checkout --default-worktree)" || exit 1
+    cd -- "${target}" || exit 1
+    default="$(git branch --show-current)" || exit 1
+    printf 'Upstream of %s is gone, using %s in %s\n' "${current}" "${default}" "${target}" 1>&2
+    if [ "${DEV_HELPERS_TRACK_CWD:-}" = 1 ]; then
+        printf '%s\n' "${target}" >&3
+    fi
+    # The default may have no tracking configuration of its own.
+    git-color merge --ff-only "refs/remotes/origin/${default}" || fail "Cannot update ${default}"
+else
+    git-color pull || fail "Pull failed"
+fi
 remote_branches="$(git branch --list --remotes --format="%(refname:lstrip=2) %(committerdate:unix)" | grep -v "^origin/HEAD ")"
 while read -r branch committer_date; do
     [ -z "${branch}" ] && continue
@@ -59,10 +81,9 @@ while read -r branch committer_date; do
     git-color branch --track "${branch#origin/}" "${branch}"
 done <<< "${remote_branches}"
 if [ "${clear_local_branches}" -eq 1 ]; then
-    git-color fetch --prune
-    # Skip branches checked out in any worktree (incl. current); they can't be deleted
-    git -c color.ui=false for-each-ref \
-        --format='%(refname:short) %(upstream:track) %(worktreepath)' refs/heads \
-        | awk '$2=="[gone]" && $3=="" {print $1}' \
-        | xargs -r git-color --color=always branch -D
+    # Switching away must not make local-only commits eligible for deletion.
+    git -c color.ui=false for-each-ref --merged HEAD \
+        --format='%(refname:lstrip=2)%09%(upstream:track)%09%(worktreepath)' refs/heads \
+        | awk -F '\t' '$2=="[gone]" && $3=="" {print $1}' \
+        | xargs -r -d '\n' git-color --color=always branch -d --
 fi

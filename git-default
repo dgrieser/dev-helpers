@@ -44,6 +44,7 @@ done
 git_dir="$(git rev-parse --show-toplevel)" || fail "Not a git repo?"
 
 remote_head() {
+    git -C "${git_dir}" show-ref --verify --quiet refs/remotes/origin/HEAD || return 1
     git -C "${git_dir}" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null
 }
 
@@ -84,7 +85,7 @@ if [ -z "${ref}" ]; then
 fi
 
 if [ -n "${ref}" ]; then
-    [ "${fqn}" -eq 0 ] && basename "${ref}" || echo "${ref}"
+    [ "${fqn}" -eq 0 ] && echo "${ref#origin/}" || echo "${ref}"
     exit 0
 fi
 

@@ -39,8 +39,12 @@ at its next prompt: to the main tree recorded at the removal (the same
 subdirectory when it exists there), else to the main tree a worktree under
 `$WORKSPACE_WORKTREE` mirrors (under `$WORKSPACE`, or under `$HOME` for one below
 `$WORKSPACE_WORKTREE/home.dir`), else to the nearest directory that still exists.
-This holds for every shell in that worktree, not just the one that ran the
-command. Source it after the prompt is set up, so the hook runs first:
+When the main tree is known, the hook prefers the worktree holding the
+default branch. If the branch is free, the hook switches the main tree to
+it when safe. Removals by `git-mr` or `git-pr` keep the branch those commands
+selected in the main tree. This applies to every shell left in the removed worktree.
+The integration also lets [git-track-branches](#git-track-branches) change
+the calling shell's directory. Source it after setting up the prompt.
 
 ```bash
 source /usr/local/share/dev-helpers/dev-helpers.bash
@@ -225,8 +229,11 @@ git-change <branch>
 
 ### git-checkout
 Checkout given branch, default branch if none, or `-` for previous.
+`--default-worktree` prints the path of the worktree holding the default
+branch. If none does, it switches the main tree first, refusing to switch
+with uncommitted changes or a Git operation in progress.
 ```bash
-git-checkout [BRANCH]
+git-checkout [BRANCH | --default-worktree]
 ```
 
 ### git-clone
@@ -746,9 +753,16 @@ git-tag [<tag>] [-d] [-r] [-y]
 ```
 
 ### git-track-branches
-Set up tracking for all remote branches; optionally prune locals.
+Fetch and prune remote references, pull, then track remote branches updated
+within the last 30 days. Use `--max-age 0` for all branches.
+
+If the current branch's upstream disappeared, fast-forward the default
+branch in its [worktree](#git-checkout). With the [Bash integration](#install),
+the shell follows it there. Existing linked worktrees stay intact.
+`--clear` removes local branches whose upstream is gone only if they are
+merged into the updated branch and free in every worktree.
 ```bash
-git-track-branches [-C|--clear]
+git-track-branches [-C|--clear] [-a|--max-age DAYS]
 ```
 
 ### git-worktree

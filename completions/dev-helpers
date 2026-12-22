@@ -354,7 +354,7 @@ _git-checkout()
     local cur prev
     __dh_init
     if [[ "${cur}" == -* ]]; then
-        __dh_compgen "-h --help"
+        __dh_compgen "-h --help --default-worktree"
     else
         __dh_compgen "$(__dh_all_branches)"
     fi

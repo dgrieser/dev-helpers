@@ -8,7 +8,7 @@ GIT_METADATA_FOLDER="${HOME}/.git-metadata"
 
 usage() {
     cat <<EOF 1>&2
-usage: ${APP_NAME} [BRANCH]
+usage: ${APP_NAME} [BRANCH | --default-worktree]
 
 Checkout the given branch, or the default branch if none is given.
 
@@ -17,6 +17,8 @@ BRANCH          The name of the branch to checkout.
                 To checkout the previous branch, use "-".
 
 Options:
+    --default-worktree   Print the default branch's worktree, switching the
+                         main tree to that branch if necessary and safe
     -h|--help   show this help
 EOF
     exit 1
@@ -31,12 +33,47 @@ fail() {
     exit 1
 }
 
+# A linked worktree may still hold the old branch. Leave it intact, and
+# reuse the default branch wherever it is already checked out.
+default_worktree() {
+    local dir entry changes state git_path current
+
+    dir="$(git branch --list --format='%(worktreepath)' -- "${default_branch}")" || exit 1
+    if [ -z "${dir}" ]; then
+        # Git lists the main tree first. -z keeps unusual paths unquoted.
+        IFS= read -r -d '' entry < <(git worktree list --porcelain -z) || exit 1
+        dir="${entry#worktree }"
+    fi
+    [ -e "${dir}/.git" ] || fail "Missing worktree: ${dir}"
+    cd -- "${dir}" || fail "Cannot enter worktree: ${dir}"
+    current="$(git branch --show-current)" || exit 1
+    [ -n "${current}" ] || fail "Detached HEAD in ${dir}"
+    if [ "${current}" != "${default_branch}" ]; then
+        changes="$(git status --porcelain --untracked-files=normal)" || exit 1
+        [ -z "${changes}" ] || fail "Uncommitted changes in ${dir}"
+        git_path="$(git rev-parse --absolute-git-dir)" || exit 1
+        for state in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD sequencer BISECT_LOG; do
+            [ ! -e "${git_path}/${state}" ] || fail "Git operation in progress in ${dir}"
+        done
+        if git show-ref --verify --quiet "refs/heads/${default_branch}"; then
+            git-color switch -- "${default_branch}" 1>&2 || exit 1
+        else
+            git-color switch --track "origin/${default_branch}" 1>&2 || exit 1
+        fi
+    fi
+    printf '%s\n' "${dir}"
+}
+
 branch=""
+use_worktree=0
 
 while [ "${#}" -gt 0 ]; do
     case "${1}" in
         -h|--help)
             usage
+            ;;
+        --default-worktree)
+            use_worktree=1
             ;;
         *)
             if [ -z "${branch}" ]; then
@@ -51,6 +88,11 @@ done
 
 git_dir="$(git rev-parse --show-toplevel)" || fail "Not a git repo?"
 default_branch="$(git-default)" || fail "Failed to get default branch"
+if [ "${use_worktree}" -eq 1 ]; then
+    [ -z "${branch}" ] || usage
+    default_worktree
+    exit $?
+fi
 current_branch="$(git -C "${git_dir}" branch --show-current)"
 checkout_history="${GIT_METADATA_FOLDER}/${git_dir#/}/checkout.history"
 mkdir -p "$(dirname "${checkout_history}")" || fail "Failed to create checkout history folder ${checkout_history}"
