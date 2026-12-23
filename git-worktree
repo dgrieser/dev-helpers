@@ -30,7 +30,8 @@ Commands:
   delete                Delete a worktree and print its main dir; without
                         BRANCH the current linked worktree, or one picked
                         interactively when run from the main tree
-  move-to-main          Move uncommitted changes from a linked worktree to its main tree
+  move-to-main          Move uncommitted changes from a linked or isolated
+                        worktree to its main tree
   interactive           Pick from every worktree of the repository: enter
                         offers what to do with it (go to, delete, move its
                         changes to the main tree), alt-a adds a worktree,
@@ -59,6 +60,12 @@ Options:
   -c, --create           add only: create BRANCH without asking when it does
                          not exist, from --base or else the default remote
                          branch, fetching the base unless --no-fetch
+      --isolate          Add an independent, writable clone at the tip of an
+                         existing local branch, even if checked out. Reuse it
+                         until deleted. Pulls use the configured upstream or
+                         the original local branch. Pushes to origin are
+                         disabled. With go, delete or list, select only
+                         isolated worktrees.
       --fetch           Fetch the base before creating the branch
       --no-fetch         Do not fetch the base before creating the branch
                          (asked interactively when neither is given)
@@ -407,6 +414,7 @@ resolve_branch() {
 # WORKSPACE_WORKTREE/HOME_MIRROR_DIR. A main tree inside WORKSPACE_WORKTREE would
 # mirror into the mirrors, one below WORKSPACE/HOME_MIRROR_DIR into those of HOME.
 resolve_workdir() {
+    local repo_path
     source_path="$(canonical_dir "${1}")" ||
         fail "Workdir does not exist: ${1}"
     require_git_repo "${source_path}"
@@ -416,7 +424,13 @@ resolve_workdir() {
     source_worktree="$(canonical_dir "${source_worktree}")" ||
         fail "Cannot resolve git root: ${source_path}"
 
-    main_tree="$(git -C "${source_worktree}" worktree list --porcelain 2>/dev/null |
+    repo_path="${source_worktree}"
+    if inside_path "${source_worktree}" "${workspace_worktree_root}" &&
+        [ -f "${source_worktree}/.git/dev-helpers-isolate" ]; then
+        IFS= read -r repo_path < "${source_worktree}/.git/dev-helpers-isolate" ||
+            fail "Cannot read isolated worktree metadata: ${source_worktree}"
+    fi
+    main_tree="$(git -C "${repo_path}" worktree list --porcelain 2>/dev/null |
         sed -n "1s/^worktree //p")"
     workdir="$(canonical_dir "${main_tree}")" ||
         fail "Cannot resolve main tree: ${source_worktree}"
@@ -435,7 +449,11 @@ resolve_workdir() {
     fi
     [ -z "${repo_mirror_rel}" ] || repo_mirror_dir="${repo_mirror_dir}/${repo_mirror_rel}"
 
-    if [ "${source_worktree}" = "${workdir}" ]; then
+    isolate_dir="${repo_mirror_dir}/.isolated"
+    if [ "${repo_path}" != "${source_worktree}" ]; then
+        read_isolate "${source_worktree}" || fail "Invalid isolated worktree: ${source_worktree}"
+        source_kind="isolated"
+    elif [ "${source_worktree}" = "${workdir}" ]; then
         source_kind="main"
     else
         source_kind="linked"
@@ -446,7 +464,105 @@ target_path_for() {
     echo "${repo_mirror_dir}/${1}"
 }
 
+# Keep each clone one directory deep. Even after a branch is deleted, its
+# clone must never become the parent of another branch's clone.
+isolate_path_for() {
+    local name="${1//%/%25}"
+    printf '%s/%s\n' "${isolate_dir}" "${name//\//%2F}"
+}
+
+# Only recognize our own clones at their exact mirrored location.
+read_isolate() {
+    local marker="${1}/.git/dev-helpers-isolate" owner
+    [ -d "${1}/.git" ] && [ ! -L "${1}/.git" ] && [ -f "${marker}" ] && [ ! -L "${marker}" ] || return 1
+    { IFS= read -r owner && IFS= read -r isolate_branch && IFS= read -r isolate_head; } < "${marker}" || return 1
+    [ "${owner}" = "${workdir}" ] && [[ "${isolate_head}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] &&
+        git -C "${workdir}" check-ref-format "refs/heads/${isolate_branch}" &&
+        [ "${1}" = "$(isolate_path_for "${isolate_branch}")" ] &&
+        [ "${1}" = "$(git -C "${1}" rev-parse --show-toplevel 2>/dev/null)" ]
+}
+
+isolate_rows() {
+    local path isolate_branch isolate_head head
+    for path in "${isolate_dir}"/*; do
+        read_isolate "${path}" || continue
+        head="$(git -C "${path}" rev-parse --verify HEAD 2>/dev/null)" || head="unknown"
+        printf '%s\t%s\t0\t0\t%s\tisolated\n' "${path}" "${head:0:7}" "${isolate_branch}"
+    done
+}
+
+# Copy the branch and its cached upstream from the local repository. No
+# network access is needed until the first pull. The upstream may have a
+# different name, or be another local branch (remote ".").
+clone_isolate() {
+    local dest="${1}" oid="${2}" remote merge tracking url upstream
+    local -a refspec=()
+    # A single-branch clone may have a configured upstream outside its
+    # fetch refspec. In that case Git's %(upstream) is empty until fetched.
+    remote="$(git -C "${workdir}" config --get "branch.${branch}.remote")"
+    merge="$(git -C "${workdir}" config --get "branch.${branch}.merge")"
+    if [ -z "${remote}" ] || [[ "${merge}" != refs/heads/* ]]; then
+        remote=.
+        merge="refs/heads/${branch}"
+    fi
+    if [ "${remote}" = . ]; then
+        url="${workdir}"
+        tracking="${merge}"
+    else
+        url="$(git -C "${workdir}" remote get-url "${remote}")" || return 1
+        tracking="$(git -C "${workdir}" for-each-ref --format='%(upstream)' "refs/heads/${branch}")"
+        case "${url}" in
+            /*|*:*) ;;
+            *) url="${workdir}/${url}" ;;
+        esac
+    fi
+    upstream="${merge#refs/heads/}"
+    if [ -n "${tracking}" ] && git -C "${workdir}" show-ref --verify --quiet "${tracking}"; then
+        refspec=("${tracking}:refs/remotes/origin/${upstream}")
+    fi
+
+    # Fetch into a new repo so there are no shared objects, refs or config.
+    # Suppress checkout hooks until the clone is in its final location.
+    git init --quiet --template= --object-format="$(git -C "${workdir}" rev-parse --show-object-format)" "${dest}" &&
+        git -C "${dest}" fetch --quiet --update-shallow --no-write-fetch-head --no-tags \
+            --no-recurse-submodules "${workdir}" "${oid}" "${refspec[@]}" &&
+        git -C "${dest}" -c core.hooksPath=/dev/null checkout --quiet --no-track -b "${branch}" "${oid}" >/dev/null &&
+        git -C "${dest}" remote add --no-tags -t "${upstream}" origin "${url}" &&
+        git -C "${dest}" remote set-url --push origin file:///dev/null &&
+        git -C "${dest}" config "branch.${branch}.remote" origin &&
+        git -C "${dest}" config "branch.${branch}.merge" "${merge}"
+}
+
+add_isolate() (
+    local target oid temp
+    target="$(isolate_path_for "${branch}")"
+    oid="$(git -C "${workdir}" show-ref --verify --hash "refs/heads/${branch}" 2>/dev/null)" ||
+        fail "No such local branch: ${branch}"
+    if [ -e "${target}" ] || [ -L "${target}" ]; then
+        read_isolate "${target}" || fail "Target is not an isolated worktree of this repository: ${target}"
+        [ "$(git -C "${target}" rev-parse --verify HEAD)" = "${oid}" ] ||
+            warning "Reusing the existing isolated worktree at a different revision."
+        echo "${target}"
+        return
+    fi
+
+    mkdir -p "${isolate_dir}" && [ "$(canonical_dir "${isolate_dir}")" = "${isolate_dir}" ] ||
+        fail "Cannot create isolated worktree directory: ${isolate_dir}"
+    temp="$(mktemp -d "${isolate_dir}/.new.XXXXXX")" || fail "Cannot create temporary directory"
+    trap 'rm -rf -- "${temp}"' EXIT
+    clone_isolate "${temp}" "${oid}" || fail "Cannot check out isolated copy of ${branch}"
+    printf '%s\n' "${workdir}" "${branch}" "${oid}" > "${temp}/.git/dev-helpers-isolate" ||
+        fail "Cannot record isolated worktree metadata"
+    mv -Tn -- "${temp}" "${target}" && [ ! -d "${temp}" ] || fail "Cannot install isolated worktree: ${target}"
+    trap - EXIT
+    echo "${target}"
+)
+
 add_worktree() {
+    if [ "${isolate_arg}" = 1 ]; then
+        add_isolate
+        return
+    fi
     target="$(target_path_for "${branch}")"
     create_branch=0
 
@@ -501,10 +617,14 @@ add_worktree() {
     echo "${target}"
 }
 
-# Every worktree the repository registers, wherever it lives, one
-# "path<TAB>head<TAB>is_main<TAB>prunable<TAB>branch" row each. The branch goes
-# last as it is empty for a detached HEAD, and read merges adjacent tabs.
+# Rows are "path<TAB>head<TAB>is_main<TAB>prunable<TAB>branch". Isolated
+# clones have a branch name and one extra field, "isolated".
 worktree_rows() {
+    [ "${isolate_arg}" = 1 ] || registered_rows
+    isolate_rows
+}
+
+registered_rows() {
     worktree_output="$(git -C "${workdir}" worktree list --porcelain)" ||
         fail "git worktree list failed"
     printf "%s\n" "${worktree_output}" |
@@ -559,6 +679,7 @@ format_worktree_row() {
     if [ "${4}" = "1" ]; then
         entry="${entry} (prunable)"
     fi
+    [ -z "${6}" ] || entry="${entry} (${6})"
     echo "${entry}"
 }
 
@@ -568,10 +689,11 @@ mirror_gitdir_of() {
 }
 
 unregistered_mirror_worktrees() {
+    [ "${isolate_arg}" != 1 ] || return 0
     [ -d "${repo_mirror_dir}" ] || return 0
     repo_common_dir="$(git_common_dir "${workdir}")" || return 0
 
-    find "${repo_mirror_dir}" -mindepth 2 -name .git -print 2>/dev/null |
+    find "${repo_mirror_dir}" -name .isolated -prune -o -name .git -prune -print 2>/dev/null |
         sed "s|/\.git$||" |
         sort |
         while IFS= read -r candidate; do
@@ -589,11 +711,12 @@ unregistered_mirror_worktrees() {
 }
 
 list_worktrees() {
+    local path head is_main prunable branch kind
     rows="$(worktree_rows)" || exit 1
     printf "%s\n" "${rows}" |
-        while IFS="$(printf "\t")" read -r path head is_main prunable branch; do
+        while IFS="$(printf "\t")" read -r path head is_main prunable branch kind; do
             [ -n "${path}" ] || continue
-            format_worktree_row "${path}" "${head}" "${is_main}" "${prunable}" "${branch}"
+            format_worktree_row "${path}" "${head}" "${is_main}" "${prunable}" "${branch}" "${kind}"
         done
     unregistered_mirror_worktrees "$(printf "%s\n" "${rows}" | cut -f1)" |
         sed "s/\$/ (unregistered)/"
@@ -605,9 +728,22 @@ has_linked_worktrees() {
 }
 
 worktree_of_branch() {
-    rows="$(worktree_rows)" || exit 1
+    local rows path
+    if [ "${isolate_arg}" = 1 ]; then
+        path="$(isolate_path_for "${1}")"
+        read_isolate "${path}" && echo "${path}"
+        return
+    fi
+    rows="$(registered_rows)" || exit 1
     printf "%s\n" "${rows}" |
-        awk -F "\t" -v branch="${1}" '$5 == branch { print $1; exit }'
+        awk -F "\t" -v branch="${1}" '"b" $5 == "b" branch { print $1; exit }'
+}
+
+resolve_target() {
+    target="$(worktree_of_branch "${branch}")"
+    [ -n "${target}" ] && return
+    [ "${isolate_arg}" != 1 ] || fail "No isolated worktree for ${branch}"
+    fail "No worktree has ${branch} checked out"
 }
 
 # Picker items "path<TAB>title", never the worktree the run started in. go (${1})
@@ -617,7 +753,7 @@ worktree_of_branch() {
 worktree_items() {
     rows="$(worktree_rows)" || exit 1
     printf "%s\n" "${rows}" |
-        while IFS="$(printf "\t")" read -r path head is_main prunable branch; do
+        while IFS="$(printf "\t")" read -r path head is_main prunable branch kind; do
             [ -n "${path}" ] || continue
             [ "${path}" = "${source_worktree}" ] && continue
             if [ "${1}" = "go" ]; then
@@ -636,6 +772,7 @@ worktree_items() {
                 title="${title} (${path})"
             fi
             [ "${prunable}" = "1" ] && title="${title} (prunable)"
+            [ -z "${kind}" ] || title="${title} (${kind})"
             printf "%s\t%s\n" "${path}" "${title}"
         done
 }
@@ -651,8 +788,7 @@ pick_worktree() {
 
 go_worktree() {
     if [ -n "${branch_arg}" ]; then
-        target="$(worktree_of_branch "${branch}")"
-        [ -n "${target}" ] || fail "No worktree has ${branch} checked out"
+        resolve_target
         [ -d "${target}" ] || fail "Worktree does not exist: ${target}"
     else
         pick_worktree "Go to:" "No other worktree to go to"
@@ -673,27 +809,58 @@ record_removed_worktree() {
         { rm -f "${file}.$$"; warning "Cannot record removed worktree ${1} in ${file}"; }
 }
 
+# Unlike a linked worktree, the clone owns its refs and commits. Even the
+# picker's confirmation to discard uncommitted changes does not cover those.
+delete_isolate() {
+    local isolate_branch isolate_head changes refs ref trees commits head
+    read_isolate "${1}" || fail "Invalid isolated worktree: ${1}"
+    [ ! -e "${1}/.git/modules" ] || fail "Isolated worktree contains submodule repositories: ${1}"
+    changes="$(git -C "${1}" status --porcelain --untracked-files=all --ignore-submodules=none)" ||
+        fail "Cannot check isolated worktree: ${1}"
+    [ -z "${changes}" ] || [ "${2}" = force ] || fail "Isolated worktree has uncommitted changes: ${1}"
+    refs="$(git -C "${1}" for-each-ref --format='%(refname)')" || fail "Cannot check refs: ${1}"
+    while IFS= read -r ref; do
+        case "${ref}" in
+            "refs/heads/${isolate_branch}"|refs/remotes/origin/*) ;;
+            *) fail "Isolated worktree has a local ref ${ref}: ${1}" ;;
+        esac
+    done <<< "${refs}"
+    head="$(git -C "${1}" rev-parse --verify HEAD)" &&
+        trees="$(git -C "${1}" worktree list --porcelain)" &&
+        [ "${trees}" = "$(printf 'worktree %s\nHEAD %s\nbranch refs/heads/%s' "${1}" "${head}" "${isolate_branch}")" ] ||
+        fail "Isolated worktree has changed branches or has linked worktrees: ${1}"
+    # Permit pulled commits and the initial local history, even if it was
+    # ahead of the upstream. Protect commits saved only in the reflog too.
+    commits="$(git -C "${1}" rev-list -1 --all --reflog --not "${isolate_head}" --remotes=origin)" &&
+        [ -z "${commits}" ] || fail "Isolated worktree may contain local commits: ${1}"
+    rm -rf -- "${1}" || fail "Cannot remove isolated worktree: ${1}"
+}
+
 delete_worktree() {
     if [ -n "${branch_arg}" ]; then
-        target="$(worktree_of_branch "${branch}")"
-        [ -n "${target}" ] || fail "No worktree has ${branch} checked out"
-    elif [ "${source_kind}" = "linked" ]; then
+        resolve_target
+    elif [ "${source_kind}" = "isolated" ] ||
+        { [ "${source_kind}" = "linked" ] && [ "${isolate_arg}" != 1 ]; }; then
         target="${source_worktree}"
     else
         pick_worktree "Delete:" "No worktree to delete"
     fi
 
     [ "${target}" != "${workdir}" ] || fail "Cannot delete the main tree: ${workdir}"
-    git-color -C "${workdir}" worktree remove "${target}" ||
-        fail "git worktree remove failed"
+    if inside_path "${target}" "${isolate_dir}"; then
+        delete_isolate "${target}"
+    else
+        git-color -C "${workdir}" worktree remove "${target}" ||
+            fail "git worktree remove failed"
+    fi
     record_removed_worktree "${target}"
     echo "Deleted worktree: ${target}" 1>&2
     echo "${workdir}"
 }
 
 move_to_main() {
-    [ "${source_kind}" = "linked" ] ||
-        fail "move-to-main must run from a linked worktree or use --workdir"
+    [ "${source_kind}" != "main" ] ||
+        fail "move-to-main must run from a linked or isolated worktree or use --workdir"
     has_uncommitted_changes "${source_worktree}" ||
         fail "No uncommitted changes to move: ${source_worktree}"
     require_clean_tree "${workdir}" "Main tree"
@@ -970,8 +1137,9 @@ pick_print() {
         printf "PATH\t%sBRANCH\tSTATE\tWORKTREE\n" "${NO_MARKER}"
         {
             printf "%s\n" "${rows}" |
-                while IFS="$(printf "\t")" read -r path head is_main prunable branch; do
+                while IFS="$(printf "\t")" read -r path head is_main prunable branch kind; do
                     [ -n "${path}" ] || continue
+                    [ -z "${kind}" ] || branch="${branch} (${kind})"
                     if [ "${path}" = "${current}" ]; then
                         branch_cell="${GREEN}* ${branch:-(detached ${head})}${NC}"
                     else
@@ -1054,9 +1222,9 @@ pick_preview() {
         preview_field "State" "${RED}unregistered${NC}"
         return 0
     fi
-    IFS="$(printf "\t")" read -r _ head is_main prunable branch <<< "${row}"
+    IFS="$(printf "\t")" read -r _ head is_main prunable branch kind <<< "${row}"
 
-    preview_field "Branch" "${branch:-(detached)}"
+    preview_field "Branch" "${branch:-(detached)}${kind:+ (${kind})}"
     if [ "${prunable}" = "1" ]; then
         preview_field "HEAD" "$(git -C "${workdir}" log -1 --format="%h %s (%cr)" "${head}" 2>/dev/null)"
         preview_field "State" "$(preview_state "${1}" "${is_main}" "${prunable}")"
@@ -1127,7 +1295,9 @@ pick_delete() {
     [ "${1}" != "${workdir}" ] || fail "Cannot delete the main tree"
     is_registered_worktree "${1}" ||
         fail "Not a registered worktree, remove the dir yourself: ${1}"
-    if [ "${2}" = "force" ]; then
+    if inside_path "${1}" "${isolate_dir}"; then
+        delete_isolate "${1}" "${2}"
+    elif [ "${2}" = "force" ]; then
         git -C "${workdir}" worktree remove --force "${1}" >/dev/null || exit 1
     else
         git -C "${workdir}" worktree remove "${1}" >/dev/null || exit 1
@@ -1141,7 +1311,7 @@ pick_delete() {
 }
 
 pick_move() {
-    [ "${1}" != "${workdir}" ] || fail "Pick a linked worktree to move its changes to the main tree"
+    [ "${1}" != "${workdir}" ] || fail "Pick a linked or isolated worktree to move its changes to the main tree"
     [ -d "${1}" ] || fail "Worktree dir is gone: ${1}"
     is_registered_worktree "${1}" ||
         fail "Not a registered worktree: ${1}"
@@ -1240,7 +1410,7 @@ interactive_worktrees() {
         fail "Cannot write ${pick_state}.workdir"
     printf "%s\n" "${source_worktree}" > "${pick_state}.current" ||
         fail "Cannot write ${pick_state}.current"
-    printf "%s\n" "${branch_arg}" "${base_arg}" "${fetch_arg}" > "${pick_state}.add" ||
+    printf "%s\n" "${branch_arg}" "${base_arg}" "${fetch_arg}" "${isolate_arg}" > "${pick_state}.add" ||
         fail "Cannot write ${pick_state}.add"
 
     pick_cmd="$(readlink -f -- "${0}") --id ${id}"
@@ -1321,6 +1491,7 @@ base_arg=""
 base=""
 fetch_arg=""
 create_arg=0
+isolate_arg=0
 do_fetch=0
 workdir_arg=""
 home_root=""
@@ -1349,6 +1520,9 @@ while [ "${#}" -gt 0 ]; do
             ;;
         -c|--create)
             create_arg=1
+            ;;
+        --isolate)
+            isolate_arg=1
             ;;
         --fetch)
             fetch_arg="yes"
@@ -1400,6 +1574,10 @@ done
 
 [ -n "${mode}" ] || mode="menu"
 [ "${create_arg}" = "0" ] || [ "${mode}" = "add" ] || fail "--create can only be used with add"
+if [ "${isolate_arg}" = 1 ]; then
+    [ "${create_arg}" = 0 ] && [ -z "${base_arg}${fetch_arg}" ] ||
+        fail "--isolate requires an existing local branch and cannot be combined with --create, --base or --fetch/--no-fetch"
+fi
 
 [ -n "${WORKSPACE:-}" ] || fail "WORKSPACE is not set"
 [ -n "${WORKSPACE_WORKTREE:-}" ] || fail "WORKSPACE_WORKTREE is not set"
@@ -1419,7 +1597,7 @@ case "${mode}" in
     pick-*)
         workdir_arg="$(cat "${pick_state}.workdir" 2>/dev/null)" ||
             fail "No interactive picker runs with id ${id}"
-        { IFS= read -r branch_arg; IFS= read -r base_arg; IFS= read -r fetch_arg; } \
+        { IFS= read -r branch_arg; IFS= read -r base_arg; IFS= read -r fetch_arg; IFS= read -r isolate_arg; } \
             < "${pick_state}.add" 2>/dev/null
         ;;
 esac
@@ -1456,6 +1634,7 @@ case "${mode}" in
         ;;
     move-to-main)
         [ -z "${branch_arg}" ] || fail "--branch cannot be used with move-to-main"
+        [ "${isolate_arg}" != 1 ] || [ "${source_kind}" = isolated ] || fail "Not in an isolated worktree"
         move_to_main
         ;;
     menu)

@@ -769,7 +769,7 @@ git-track-branches [-C|--clear] [-a|--max-age DAYS]
 Manage mirrored git worktrees under `$WORKSPACE_WORKTREE`, alongside any other
 worktrees of the repository.
 ```bash
-git-worktree [add|list|go|delete|move-to-main|interactive] [-b <branch>] [-B <base>] [-c] [--fetch|--no-fetch] [-w <dir>]
+git-worktree [add|list|go|delete|move-to-main|interactive] [-b <branch>] [--isolate] [-B <base>] [-c] [--fetch|--no-fetch] [-w <dir>]
 ```
 Only `add` is bound to `$WORKSPACE_WORKTREE`. The repository is resolved through
 git from any of its worktrees, so `list`, `go`, `delete` and `move-to-main` also
@@ -805,6 +805,36 @@ already have a worktree instead of every local branch.
 
 `add` refuses a branch that another worktree, the main tree included, already
 has checked out, and prints where it is.
+
+Use `--isolate` for a writable copy of an existing local branch, even when
+another worktree has it checked out.
+
+```bash
+git-worktree add --isolate -b main
+git-worktree go --isolate -b main
+git-worktree list --isolate
+git-worktree delete --isolate -b main
+```
+
+Each isolated worktree is a separate clone of the local branch at its
+committed tip. It has its own files, refs, configuration and object store,
+so it costs extra disk space. Creation works offline. Repeating `add` reuses
+the clone, preserving local work even if the source branch has moved.
+Run `git pull` inside the clone to update it. Its `origin` tracks the source
+branch's configured upstream, or the branch in the local repository when it
+has no upstream. The push URL is disabled to prevent accidental pushes.
+
+Clones live under `.isolated` in the repository's mirror, with `%` and `/`
+in branch names encoded as `%25` and `%2F`. Omit `--create`, `--base` and
+fetch options when using `--isolate`.
+
+`list` and the pickers label clones `(isolated)`. Use `--isolate` to show
+only clones and to make interactive adds isolated. With `-b`, `go` and
+`delete` select the regular worktree unless given `--isolate`. From inside a
+clone, `delete` alone removes that clone. It refuses uncommitted changes,
+extra local refs, local commits, a branch switch or additional worktrees.
+As with regular worktrees, deletion removes ignored files such as build
+output. Use `move-to-main` to transfer uncommitted changes to a clean main tree.
 
 Without a command `git-worktree` asks in a `prompt-select` menu whether to add a
 worktree or to list them in the `interactive` picker. `-b`, `-B`, `--fetch` and

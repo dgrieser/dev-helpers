@@ -95,19 +95,24 @@ __dh_commits()
 # Branches of the worktrees git-worktree can switch to or delete, read off its
 # own list output so the WORKSPACE/WORKSPACE_WORKTREE mapping stays in one place.
 # The bracketed branch is the last field, which skips the main tree, detached
-# heads and unregistered directories. A prunable worktree has no dir to switch
-# into, so only delete (${1}) takes the branch in front of its marker.
+# heads and unregistered directories. With --isolate only the clones count,
+# including one for the current branch. Only delete can take a prunable one.
 __dh_worktree_branches()
 {
-    local current
+    local current isolated=0
+    [[ " ${COMP_WORDS[*]} " == *" --isolate "* ]] && isolated=1
     current="$(LC_ALL=C git symbolic-ref --quiet --short HEAD 2>/dev/null)"
     git-worktree list 2>/dev/null |
-        awk -v current="${current}" -v command="${1}" '{
+        awk -v current="${current}" -v command="${1}" -v isolated="${isolated}" '{
             field = $NF
+            if (isolated) {
+                if (field != "(isolated)") next
+                field = $(NF - 1)
+            }
             if (command == "delete" && field == "(prunable)") field = $(NF - 1)
             if (field !~ /^\[.*\]$/) next
             branch = substr(field, 2, length(field) - 2)
-            if (branch != current) print branch
+            if (isolated || branch != current) print branch
         }'
 }
 
@@ -817,7 +822,7 @@ _git-worktree()
             return 0 ;;
     esac
     if [[ "${cur}" == -* ]]; then
-        __dh_compgen "-b --branch -B --base -c --create --fetch --no-fetch -w --workdir -h --help"
+        __dh_compgen "-b --branch -B --base -c --create --isolate --fetch --no-fetch -w --workdir -h --help"
     elif [ "${COMP_CWORD}" -eq 1 ]; then
         __dh_compgen "add list go delete move-to-main interactive"
     fi
