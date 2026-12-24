@@ -20,7 +20,9 @@ Commands:
     WORKSPACE_WORKTREE/<path under WORKSPACE>/BRANCH
     or, for a main tree outside WORKSPACE but under HOME, at:
     WORKSPACE_WORKTREE/${HOME_MIRROR_DIR}/<path under HOME>/BRANCH
-    If BRANCH does not exist, ask before creating it, unless --create.
+    With --isolate, replace BRANCH in either path with .isolated/BRANCH,
+    encoding % as %25 and / as %2F. The branch must already exist locally.
+    Otherwise, ask before creating a missing branch unless given --create.
   list                  List every worktree of the resolved repository: the
                         main tree, the mirrored worktrees, worktrees elsewhere,
                         and mirrored dirs that the repository no longer

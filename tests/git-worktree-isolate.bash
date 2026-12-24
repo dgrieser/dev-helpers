@@ -7,6 +7,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 export PATH="$root:$PATH" HOME="$tmp" GIT_CONFIG_NOSYSTEM=1
 export WORKSPACE="$tmp/src" WORKSPACE_WORKTREE="$tmp/mirror"
 main="$WORKSPACE/team/my project"
+mirror="$WORKSPACE_WORKTREE/team/my project"
 remote="$WORKSPACE/team/upstream"
 mkdir -p "$WORKSPACE/team"
 
@@ -47,6 +48,7 @@ new="$(git rev-parse upstream/trunk)"
 echo dirty > sub/file
 echo extra > untracked
 iso="$(git-worktree add --isolate -b main)"
+[[ "$iso" = "$mirror/.isolated/main" ]]
 [[ -d "$iso/.git" && ! -e "$iso/untracked" && $(<"$iso/sub/file") = one ]]
 [[ $(git -C "$iso" branch --show-current) = main ]]
 [[ $(git -C "$iso" rev-parse HEAD) = "$old" ]]
@@ -77,6 +79,13 @@ echo generated > "$iso/build/artifact"
 git restore sub/file
 rm untracked
 
+# Repositories elsewhere under HOME use the same layout inside home.dir.
+outside="$HOME/team/my project"
+git clone -q "$remote" "$outside"
+iso="$(git-worktree -w "$outside" add --isolate -b trunk)"
+[[ "$iso" = "$WORKSPACE_WORKTREE/home.dir/team/my project/.isolated/trunk" ]]
+[[ $(git-worktree -w "$iso" delete) = "$outside" ]]
+
 # A single-branch source may not have a tracking ref for its configured upstream.
 git -C "$remote" branch other trunk
 git branch uncached "$old"
@@ -96,6 +105,12 @@ git branch -f "$branch" "$new"
 git -C "$iso" pull -q
 [[ $(git -C "$iso" rev-parse HEAD) = "$new" ]]
 linked="$(git-worktree add -b "$branch")"
+[[ "$linked" = "$mirror/topic/part" && "$iso" = "$mirror/.isolated/topic%2Fpart" ]]
+# A literal %2F must stay distinct from an encoded slash.
+git branch 'topic%2Fpart' "$old"
+literal="$(git-worktree add --isolate -b 'topic%2Fpart')"
+[[ "$literal" = "$mirror/.isolated/topic%252Fpart" ]]
+[[ $(git-worktree delete --isolate -b 'topic%2Fpart') = "$main" ]]
 [[ $(git-worktree -w "$iso" go -b "$branch") = "$linked" ]]
 [[ $(git-worktree -w "$linked" go --isolate -b "$branch") = "$iso" ]]
 [[ $(git-worktree delete -b "$branch") = "$main" ]]

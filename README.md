@@ -824,9 +824,15 @@ Run `git pull` inside the clone to update it. Its `origin` tracks the source
 branch's configured upstream, or the branch in the local repository when it
 has no upstream. The push URL is disabled to prevent accidental pushes.
 
-Clones live under `.isolated` in the repository's mirror, with `%` and `/`
-in branch names encoded as `%25` and `%2F`. Omit `--create`, `--base` and
-fetch options when using `--isolate`.
+Clones live under `.isolated` in the repository's mirror. For the branch
+`topic/part` in `$WORKSPACE/team/app`, both worktrees can coexist.
+
+- Regular worktree at `$WORKSPACE_WORKTREE/team/app/topic/part`
+- Isolated clone at `$WORKSPACE_WORKTREE/team/app/.isolated/topic%2Fpart`
+
+Clone paths encode `%` as `%25` and `/` as `%2F` so each branch gets a
+distinct directory. Omit `--create`, `--base` and fetch options when using
+`--isolate`.
 
 `list` and the pickers label clones `(isolated)`. Use `--isolate` to show
 only clones and to make interactive adds isolated. With `-b`, `go` and
