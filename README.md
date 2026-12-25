@@ -803,8 +803,12 @@ the main tree a `prompt-select` menu offers the other worktrees, prunable ones
 included. For `go` and `delete`, `-b/--branch` completes the branches that
 already have a worktree instead of every local branch.
 
-`add` refuses a branch that another worktree, the main tree included, already
-has checked out, and prints where it is.
+When the main tree has the branch checked out, `add` asks whether to switch the
+main tree to the default branch and continue (default yes). It refuses the branch
+and prints where it is checked out when another worktree has it, when it is the
+default branch, when the main tree has uncommitted changes or a git operation in
+progress, when another worktree has the default branch, with `--create`, or
+without a terminal.
 
 Use `--isolate` for a writable copy of an existing local branch, even when
 another worktree has it checked out.

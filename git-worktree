@@ -22,7 +22,9 @@ Commands:
     WORKSPACE_WORKTREE/${HOME_MIRROR_DIR}/<path under HOME>/BRANCH
     With --isolate, replace BRANCH in either path with .isolated/BRANCH,
     encoding % as %25 and / as %2F. The branch must already exist locally.
-    Otherwise, ask before creating a missing branch unless given --create.
+    Otherwise, ask before creating a missing branch unless given --create,
+    and before switching a clean main tree that has BRANCH checked out to the
+    default branch.
   list                  List every worktree of the resolved repository: the
                         main tree, the mirrored worktrees, worktrees elsewhere,
                         and mirrored dirs that the repository no longer
@@ -560,6 +562,29 @@ add_isolate() (
     echo "${target}"
 )
 
+# The branch to add is checked out at ${checked_out_at}. When that is the main
+# tree, offer to switch it to the default branch; fail when it cannot be
+# switched or, as with --create or without a terminal, nobody can be asked.
+free_branch() {
+    local default_branch message
+    message="${branch} is already checked out at ${checked_out_at}"
+    [ "${checked_out_at}" = "${main_tree}" ] || fail "${message}"
+    default_branch="$(default_base)"
+    if [ -z "${default_branch}" ] || [ "${default_branch}" = "${branch}" ] ||
+        [ "${create_arg}" = "1" ] || ! { : < /dev/tty; } 2>/dev/null; then
+        fail "${message}"
+    fi
+    ! has_uncommitted_changes "${workdir}" ||
+        fail "${message}, which has uncommitted changes"
+    ! branch_checked_out "${default_branch}" ||
+        fail "${message}, and ${default_branch} in another worktree"
+
+    ask_yes_no "${branch} is checked out in the main tree. Switch that to ${default_branch} and continue?" yes ||
+        back_out "${?}"
+    (cd "${workdir}" && git-checkout --default-worktree) >/dev/null ||
+        fail "Cannot switch ${workdir} to ${default_branch}"
+}
+
 add_worktree() {
     if [ "${isolate_arg}" = 1 ]; then
         add_isolate
@@ -587,7 +612,7 @@ add_worktree() {
     # only a stale registration of the target itself may already hold it
     checked_out_at="$(worktree_of_branch "${branch}")"
     if [ -n "${checked_out_at}" ] && [ "${checked_out_at}" != "${target}" ]; then
-        fail "${branch} is already checked out at ${checked_out_at}"
+        free_branch
     fi
 
     if ! branch_exists "${branch}"; then
