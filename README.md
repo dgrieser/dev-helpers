@@ -747,7 +747,15 @@ git-stash -s [-m <message>] [-u] [-k] [--staged] [-- <path>...]
 ```
 
 ### git-tag
-Create, delete, or recreate a git tag. After pushing a tag, the pipeline it triggered opens in [git-pipe](#git-pipe), which ends on its own once the pipeline succeeded; a failed pipeline keeps it open to look into and retry.
+Create, delete, or recreate a git tag. Before tagging the current branch,
+`git-tag` checks whether it contains all commits from its upstream.
+If the branch has no upstream, it checks the same branch on `origin`.
+When the branch is behind, press Enter to pull first or answer `n` to tag
+the current commit. `--yes` pulls without asking. A failed pull stops
+the command before it creates or deletes a tag.
+
+After pushing a tag, [git-pipe](#git-pipe) opens the pipeline it triggered.
+It closes on success and stays open on failure so you can investigate and retry.
 ```bash
 git-tag [<tag>] [-d] [-r] [-y]
 ```

@@ -48,6 +48,32 @@ commit_candidates() {
     git branch --format='%(refname:short)' 2>/dev/null
 }
 
+pull_before_tag() {
+    local branch="${1}" upstream missing
+    local pull_args=()
+
+    upstream="$(git for-each-ref --format='%(upstream)' "refs/heads/${branch}")" || fail "Cannot look up upstream"
+    if [ -z "${upstream}" ]; then
+        # Without tracking, check the same branch on the remote we push tags to.
+        upstream="refs/remotes/origin/${branch}"
+        pull_args=(origin "refs/heads/${branch}")
+    fi
+    [[ "${upstream}" == refs/heads/* ]] && return 0
+    git show-ref --verify --quiet "${upstream}" || return 0
+    missing="$(git rev-list -1 "HEAD..${upstream}")" || fail "Cannot compare ${branch} with ${upstream}"
+    [ -n "${missing}" ] || return 0
+
+    if [ "${yes}" -eq 0 ]; then
+        prompt-yes-no "\"${branch}\" is behind \"${upstream#refs/remotes/}\". Pull first?"
+        case "$?" in
+            0) ;;
+            1) return 0 ;;
+            *) abort ;;
+        esac
+    fi
+    git-color pull "${pull_args[@]}" || fail "Pull failed"
+}
+
 yes=0
 create=1
 delete=0
@@ -87,7 +113,8 @@ next_tag=""
 [ -n "${last_tag}" ] && [ "${create}" -eq 1 ] && next_tag="$(bump-version "${last_tag}" --no-semver 2>/dev/null)"
 [ -z "${last_tag}" ] && [ "${create}" -eq 1 ] && next_tag="v0.0.1"
 echo -e "\e[1mRecent tags\e[0m:" && echo "${recent_tags}" && echo
-echo -e "\e[1mCurrent branch\e[0m:\n$(git branch --show-current)" && echo
+branch="$(git branch --show-current)"
+echo -e "\e[1mCurrent branch\e[0m:\n${branch}" && echo
 
 if [ -z "${tag}" ]; then
     message="Tag name"
@@ -128,6 +155,13 @@ if [ "${delete}" -eq 1 ] && [ "${create}" -eq 1 ]; then
     fi
 fi
 
+# Resolve the ref, not its hash: an explicitly selected commit stays fixed
+# even if it happens to be HEAD. A failed pull must leave the old tag intact.
+if [ "${create}" -eq 1 ] && [ -n "${branch}" ] &&
+    [ "$(git rev-parse --verify --quiet --symbolic-full-name --end-of-options "${commit}")" = "refs/heads/${branch}" ]; then
+    pull_before_tag "${branch}"
+fi
+
 if [ "${delete}" -eq 1 ]; then
     if [ "${yes}" -eq 0 ]; then
         echo && warning "This will delete \e[1m${tag}\e[0m"
@@ -162,7 +196,7 @@ fi
 
 if [ "${create}" -eq 1 ]; then
     [ "${delete}" -eq 1 ] && echo
-    target="$(git branch --show-current)"
+    target="${branch}"
     [ "${recreate}" -eq 1 ] && target="$(git rev-parse --short "${commit}" 2>/dev/null || echo "${commit}")"
     if [ "${yes}" -eq 0 ]; then
         echo -e "This will tag \e[1m${target}\e[0m -> \e[1m${tag}\e[0m"
@@ -171,8 +205,8 @@ if [ "${create}" -eq 1 ]; then
     fi
     echo -e "\e[1m${target}\e[0m -> \e[1m${tag}\e[0m" && echo
     fq_tag="$(get_fq_tag "${tag}")"
-    git-color tag -f "${tag}" "${commit}" && git-color push origin "${fq_tag}"
-    [ $? -ne 0 ] && abort
+    git-color tag -f "${tag}" "${commit}" || abort
+    git-color push origin "${fq_tag}" || abort
 
     # the pipeline of interest is the one the tag just pushed triggered, so ask
     # for that ref instead of the branch and skip the tag queries; it takes a
