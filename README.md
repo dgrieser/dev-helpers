@@ -747,12 +747,23 @@ git-stash -s [-m <message>] [-u] [-k] [--staged] [-- <path>...]
 ```
 
 ### git-tag
-Create, delete, or recreate a git tag. Before tagging the current branch,
-`git-tag` checks whether it contains all commits from its upstream.
+Create, delete, or recreate a git tag. `git-tag` first compares local and
+remote tags without changing anything. If they differ, it lists the tags
+to add, update, and prune. Press Enter to apply the list or `n` to continue
+with your local tags. `--yes` applies the list without asking.
+
+**Pruning includes unpublished local tags.** A tag is pruned only if
+it is missing from every remote included in `git fetch --all`. Remotes
+excluded by `skipFetchAll` or `skipDefaultUpdate` do not count.
+When remotes disagree, `origin` takes priority.
+
+Before tagging the current branch, `git-tag` checks whether it contains
+all commits from its upstream.
 If the branch has no upstream, it checks the same branch on `origin`.
+For an excluded upstream, the check uses its last fetched tip if available.
 When the branch is behind, press Enter to pull first or answer `n` to tag
-the current commit. `--yes` pulls without asking. A failed pull stops
-the command before it creates or deletes a tag.
+the current commit. The pull leaves tags alone. `--yes` pulls without asking.
+A failed pull stops the command before it creates or replaces the requested tag.
 
 After pushing a tag, [git-pipe](#git-pipe) opens the pipeline it triggered.
 It closes on success and stays open on failure so you can investigate and retry.

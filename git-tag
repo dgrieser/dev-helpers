@@ -28,6 +28,147 @@ abort() {
     exit 1
 }
 
+confirm() {
+    [ "${yes}" -eq 1 ] && return 0
+    prompt-yes-no "${1}"
+    case "$?" in
+        0) return 0 ;;
+        1) return 1 ;;
+        *) abort ;;
+    esac
+}
+
+# Read tags and the upstream tip together without fetching objects or moving refs.
+read_remotes() {
+    local remotes remote key value refs ref oid upstream tracking_ref
+    local -A skipped=()
+    local patterns=()
+
+    if [ "${create}" -eq 1 ] && [ -n "${branch}" ]; then
+        upstream="$(git for-each-ref --format='%(upstream:remotename) %(upstream:remoteref) %(upstream)' \
+            "refs/heads/${branch}")" || fail "Cannot look up upstream"
+        read -r upstream_remote upstream_ref tracking_ref <<< "${upstream}"
+        if [ -z "${upstream_remote}" ]; then
+            upstream_remote=origin
+            upstream_ref="refs/heads/${branch}"
+            tracking_ref="refs/remotes/origin/${branch}"
+        fi
+    fi
+
+    remotes="$(git remote)" || fail "Cannot list remotes"
+    # Match fetch --all. Both spellings set the same option, last one wins.
+    while read -r key value; do
+        key="${key#remote.}"
+        skipped["${key%.*}"]="${value}"
+    done < <(git config --bool --get-regexp '^remote\..*\.skip(fetchall|defaultupdate)$')
+
+    local checked=0
+    while IFS= read -r remote; do
+        [ -n "${remote}" ] || continue
+        if [ "${skipped[${remote}]}" = true ]; then
+            # An excluded remote's last fetched tip can still tell us we're behind.
+            if [ "${remote}" = "${upstream_remote}" ]; then
+                upstream_oid="$(git rev-parse --verify --quiet "${tracking_ref}")"
+            fi
+            continue
+        fi
+        patterns=('refs/tags/*')
+        [ "${remote}" = "${upstream_remote}" ] && patterns+=("${upstream_ref}")
+        refs="$(git ls-remote --refs -- "${remote}" "${patterns[@]}")" || fail "Cannot list refs on ${remote}"
+        checked=1
+        while read -r oid ref; do
+            if [[ "${ref}" == refs/tags/* ]]; then
+                # The remote we publish to wins tag name conflicts.
+                if [ "${remote}" = origin ] || [ -z "${remote_tags[${ref}]}" ]; then
+                    remote_tags["${ref}"]="${oid}"
+                    tag_sources["${ref}"]="${remote}"
+                fi
+            elif [ "${remote}" = "${upstream_remote}" ] && [ "${ref}" = "${upstream_ref}" ]; then
+                upstream_oid="${oid}"
+            fi
+        done <<< "${refs}"
+    done <<< "${remotes}"
+    [ "${checked}" -eq 1 ] || fail "No remotes configured for fetching"
+}
+
+apply_tag_changes() {
+    local -n edits="${1}" previous="${2}"
+    local child parent blocker
+    local remove_first=() restore=()
+
+    # Git cannot delete "v1" and create "v1/rc" (or the reverse) in one
+    # transaction. Free only the names that block a replacement.
+    for child in "${!edits[@]}"; do
+        parent="${child%/*}"
+        while [[ "${parent}" == refs/tags/* ]]; do
+            if [[ "${edits[${parent}]}" == 'delete '* ]]; then
+                blocker="${parent}"
+            elif [[ "${edits[${parent}]}" == 'create '* && "${edits[${child}]}" == 'delete '* ]]; then
+                blocker="${child}"
+            else
+                parent="${parent%/*}"
+                continue
+            fi
+            remove_first+=("${edits[${blocker}]}")
+            restore+=("create ${blocker} ${previous[${blocker}]}")
+            unset 'edits[$blocker]'
+            break
+        done
+    done
+    if [ "${#remove_first[@]}" -gt 0 ]; then
+        printf '%s\n' "${remove_first[@]}" | git update-ref --no-deref --stdin || fail "Cannot free tag names"
+    fi
+    if ! printf '%s\n' "${edits[@]}" | git update-ref --no-deref --stdin; then
+        if [ "${#restore[@]}" -gt 0 ]; then
+            printf '%s\n' "${restore[@]}" | git update-ref --no-deref --stdin || fail "Cannot restore replaced tags"
+        fi
+        fail "Cannot sync local tags"
+    fi
+}
+
+sync_tags() {
+    local refs ref old new remote
+    local -A local_tags=() objects=() changes=()
+    local preview=()
+
+    refs="$(git for-each-ref --format='%(objectname) %(refname)' refs/tags)" || fail "Cannot list tags"
+    while read -r old ref; do
+        [ -n "${ref}" ] || continue
+        local_tags["${ref}"]="${old}"
+        if [ -z "${remote_tags[${ref}]}" ]; then
+            preview+=("Prune   ${ref#refs/tags/}  (${old:0:10})")
+            changes["${ref}"]="delete ${ref} ${old}"
+        fi
+    done <<< "${refs}"
+    for ref in "${!remote_tags[@]}"; do
+        old="${local_tags[${ref}]}"
+        new="${remote_tags[${ref}]}"
+        [ "${old}" = "${new}" ] && continue
+        remote="${tag_sources[${ref}]}"
+        objects["${remote}"]+="${new}"$'\n'
+        if [ -n "${old}" ]; then
+            preview+=("Update  ${ref#refs/tags/}  (${old:0:10} -> ${new:0:10} from ${remote})")
+            changes["${ref}"]="update ${ref} ${new} ${old}"
+        else
+            preview+=("Add     ${ref#refs/tags/}  (${new:0:10} from ${remote})")
+            changes["${ref}"]="create ${ref} ${new}"
+        fi
+    done
+    [ "${#changes[@]}" -gt 0 ] || return 0
+
+    echo -e "\e[1mLocal tag changes\e[0m:"
+    printf '  %s\n' "${preview[@]}" | LC_ALL=C sort
+    confirm "Apply these tag changes?" || return 0
+
+    # Fetch only the advertised objects before touching any tags.
+    for remote in "${!objects[@]}"; do
+        printf '%s' "${objects[${remote}]}" | git-color fetch --no-tags --no-prune \
+            --no-write-fetch-head --refmap= --stdin -- "${remote}" || fail "Fetch failed for ${remote}"
+    done
+    apply_tag_changes changes local_tags
+    echo
+}
+
 get_fq_tag() {
     local tag="${1}"
     local fq_tag
@@ -49,29 +190,13 @@ commit_candidates() {
 }
 
 pull_before_tag() {
-    local branch="${1}" upstream missing
-    local pull_args=()
+    local upstream="${upstream_remote}/${upstream_ref#refs/heads/}"
+    [ -n "${upstream_oid}" ] || return 0
+    # A tip we don't have yet is also missing from the current branch.
+    GIT_NO_LAZY_FETCH=1 git merge-base --is-ancestor "${upstream_oid}" HEAD 2>/dev/null && return 0
 
-    upstream="$(git for-each-ref --format='%(upstream)' "refs/heads/${branch}")" || fail "Cannot look up upstream"
-    if [ -z "${upstream}" ]; then
-        # Without tracking, check the same branch on the remote we push tags to.
-        upstream="refs/remotes/origin/${branch}"
-        pull_args=(origin "refs/heads/${branch}")
-    fi
-    [[ "${upstream}" == refs/heads/* ]] && return 0
-    git show-ref --verify --quiet "${upstream}" || return 0
-    missing="$(git rev-list -1 "HEAD..${upstream}")" || fail "Cannot compare ${branch} with ${upstream}"
-    [ -n "${missing}" ] || return 0
-
-    if [ "${yes}" -eq 0 ]; then
-        prompt-yes-no "\"${branch}\" is behind \"${upstream#refs/remotes/}\". Pull first?"
-        case "$?" in
-            0) ;;
-            1) return 0 ;;
-            *) abort ;;
-        esac
-    fi
-    git-color pull "${pull_args[@]}" || fail "Pull failed"
+    confirm "\"${branch}\" is behind \"${upstream}\". Pull first?" || return 0
+    git-color pull --no-tags --no-prune "${upstream_remote}" "${upstream_ref}" || fail "Pull failed"
 }
 
 yes=0
@@ -106,14 +231,19 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-git-color fetch --all || fail "No git repo? Abort."
+branch="$(git branch --show-current)" || fail "Cannot determine current branch"
+declare -A remote_tags=() tag_sources=()
+upstream_remote=""
+upstream_ref=""
+upstream_oid=""
+read_remotes
+sync_tags
 recent_tags="$(git tag --sort=-v:refname | head -n 10 | tac)"
 last_tag="$(echo "${recent_tags}" | tail -n 1)"
 next_tag=""
 [ -n "${last_tag}" ] && [ "${create}" -eq 1 ] && next_tag="$(bump-version "${last_tag}" --no-semver 2>/dev/null)"
 [ -z "${last_tag}" ] && [ "${create}" -eq 1 ] && next_tag="v0.0.1"
 echo -e "\e[1mRecent tags\e[0m:" && echo "${recent_tags}" && echo
-branch="$(git branch --show-current)"
 echo -e "\e[1mCurrent branch\e[0m:\n${branch}" && echo
 
 if [ -z "${tag}" ]; then
@@ -159,7 +289,7 @@ fi
 # even if it happens to be HEAD. A failed pull must leave the old tag intact.
 if [ "${create}" -eq 1 ] && [ -n "${branch}" ] &&
     [ "$(git rev-parse --verify --quiet --symbolic-full-name --end-of-options "${commit}")" = "refs/heads/${branch}" ]; then
-    pull_before_tag "${branch}"
+    pull_before_tag
 fi
 
 if [ "${delete}" -eq 1 ]; then
